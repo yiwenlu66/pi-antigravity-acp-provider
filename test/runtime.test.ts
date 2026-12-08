@@ -91,6 +91,23 @@ describe("a session whose Antigravity process died", () => {
 		}
 	});
 
+	it("names how the connection died instead of reporting the SDK's bare message", async () => {
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "acp-named-close-"));
+		const marker = path.join(directory, "crashed");
+		const { runtime } = setup(directory, { FAKE_AGENT_CRASH_ON_FIRST_PROMPT: marker });
+		try {
+			const failed = await turn(runtime, [{ role: "user", content: "hello", timestamp: 1 }], "named-close");
+			expect(failed.stopReason).toBe("error");
+			// "ACP connection closed" alone told nobody anything: every turn that dies this way now
+			// carries the exit status of the agent process, or the reason this runtime closed it.
+			expect(failed.errorMessage).not.toBe("ACP connection closed");
+			expect(failed.errorMessage).toMatch(/ACP connection closed \((exit code 1|signal |this runtime|the transport)/);
+		} finally {
+			await runtime.close();
+			fs.rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
 	it("serves the next turn from a new session when the process died between turns", async () => {
 		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "acp-exit-after-answer-"));
 		const { runtime, store, connections } = setup(directory, { FAKE_AGENT_EXIT_AFTER_PROMPT: "1" });

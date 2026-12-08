@@ -861,8 +861,14 @@ export class AntigravityRuntime {
 				}
 				// The ACP SDK reports any transport closure as a bare "ACP connection closed" Error. Say
 				// which closure it was, so a stuck session explains itself instead of looking mysterious.
-				const failure = error instanceof Error && error.message === "ACP connection closed" && binding.closeReason
-					? new AntigravityAcpError("process_exit", `Antigravity ACP connection closed (${binding.closeReason})`)
+				// Never let the SDK's bare "ACP connection closed" reach the user: name the closure from
+				// what this runtime knows — the reason it closed the connection, or how the child died.
+				const bare = error instanceof Error && error.message === "ACP connection closed";
+				const cause = bare
+					? binding.closeReason ?? await binding.connection.describeExit() ?? (binding.connection.closeRequested ? "this runtime closed it" : "the transport closed without an exit")
+					: undefined;
+				const failure = bare
+					? new AntigravityAcpError("process_exit", `Antigravity ACP connection closed (${cause})`)
 					: error;
 				if (isAbort(failure) || binding.abortRequested) abortTurn(binding);
 				// Evict closing connections before failing the stream can wake a retry. A process that
@@ -886,7 +892,7 @@ export class AntigravityRuntime {
 				recordClose("turn failed", {
 					key: binding.key,
 					session: binding.session.sessionId,
-					error: (failure instanceof Error ? failure.message : String(failure)).slice(0, 160),
+					error: (failure instanceof Error ? failure.message : String(failure)).slice(0, 300),
 					closed: binding.connection.closed,
 					alive: binding.connection.process.alive,
 					attempts: binding.inferences,

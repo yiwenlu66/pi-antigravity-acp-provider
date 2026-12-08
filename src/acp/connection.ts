@@ -390,6 +390,25 @@ export class AntigravityAcpConnection {
 		return this.closePromise !== undefined;
 	}
 
+	/**
+	 * How the child process ended, as a short sentence, or undefined when it is still running.
+	 * The ACP SDK reports every transport closure as a bare "ACP connection closed", so this is the
+	 * only place the real cause (exit code, signal, the child's last stderr lines) can come from.
+	 */
+	async describeExit(): Promise<string | undefined> {
+		const info = await Promise.race([
+			this.process.exited,
+			new Promise<undefined>((resolve) => {
+				const timer = setTimeout(() => resolve(undefined), 200);
+				timer.unref?.();
+			}),
+		]);
+		if (!info) return undefined;
+		const status = info.signal ? `signal ${info.signal}` : `exit code ${String(info.code)}`;
+		const tail = info.stderrTail.trim();
+		return tail ? `${status}: ${tail.slice(0, 300)}` : status;
+	}
+
 	get diagnosticsPath(): string | undefined {
 		return this.diagnostics.filePath;
 	}
