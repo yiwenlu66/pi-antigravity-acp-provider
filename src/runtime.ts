@@ -881,6 +881,16 @@ export class AntigravityRuntime {
 				if (isConnectionDead(binding.connection) || selfExit) {
 					await this.dropBinding(key, binding, !timedOut);
 				}
+				// A failed turn must leave a trace even when no close happens: the whole "ACP connection
+				// closed" family used to fail in tens of milliseconds with nothing written anywhere.
+				recordClose("turn failed", {
+					key: binding.key,
+					session: binding.session.sessionId,
+					error: (failure instanceof Error ? failure.message : String(failure)).slice(0, 160),
+					closed: binding.connection.closed,
+					alive: binding.connection.process.alive,
+					attempts: binding.inferences,
+				});
 				binding.writer?.fail(failure, isAbort(failure));
 				throw failure;
 			} finally {
