@@ -32,7 +32,7 @@ function setup(
 	scenario?: string,
 	mode: PermissionMode = "yolo",
 	store?: AcpSessionStore,
-	runtimeOptions?: { maxBindings?: number; idleMs?: number; modeIds?: string[]; restoredModeIds?: string[]; emitModeUpdates?: boolean },
+	runtimeOptions?: { maxBindings?: number; idleMs?: number; modeIds?: string[]; restoredModeIds?: string[]; emitModeUpdates?: boolean; reconstructionChars?: number },
 ) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-runtime-safety-")); roots.push(root);
 	const log = path.join(root, "calls.jsonl"); fs.writeFileSync(log, "");
@@ -838,7 +838,7 @@ describe("quota exhaustion", () => {
 
 describe("context handoff transport", () => {
 	it("sends active text/images and bounded labelled results through the ACP child", async () => {
-		const { runtime, entries } = setup();
+		const { runtime, entries } = setup(undefined, "yolo", undefined, { reconstructionChars: 32_000 });
 		const image = { type: "image" as const, data: "aGVsbG8=", mimeType: "image/png" };
 		const context = normalizeContext({ messages: [
 			{ role: "system", content: "BASE_RULE", sections: { rule: "OLD_RULE" }, timestamp: 0 },

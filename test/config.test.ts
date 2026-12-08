@@ -13,6 +13,7 @@ import {
 	savePermissionMode,
 	saveRuntimeUpdateMode,
 	saveToolActivityMode,
+	isReconstructionChars,
 	isToolActivityMode,
 } from "../src/config.js";
 
@@ -94,6 +95,23 @@ describe("permission configuration", () => {
 		expect(loadConfig(file).toolActivity).toBe("full");
 		saveToolActivityMode("compact", file);
 		expect(loadConfig(file).toolActivity).toBe("compact");
+	});
+
+	it("loads a reconstruction budget only when it is a usable character count", () => {
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-acp-reconstruction-"));
+		directories.push(directory);
+		const file = path.join(directory, "config.json");
+
+		expect(isReconstructionChars(120_000)).toBe(true);
+		expect(isReconstructionChars(999)).toBe(false);
+		expect(isReconstructionChars(1.5)).toBe(false);
+		expect(isReconstructionChars("120000")).toBe(false);
+
+		fs.writeFileSync(file, JSON.stringify({ permissions: "yolo", runtimeUpdates: "automatic", reconstructionChars: 120_000 }));
+		expect(loadConfig(file).reconstructionChars).toBe(120_000);
+
+		fs.writeFileSync(file, JSON.stringify({ permissions: "yolo", runtimeUpdates: "automatic", reconstructionChars: 12 }));
+		expect(loadConfig(file).reconstructionChars).toBeUndefined();
 	});
 
 	it("resolves default agent directory and config paths when PI_CODING_AGENT_DIR is unset", () => {

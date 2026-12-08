@@ -109,7 +109,7 @@ describe("instruction safety", () => {
 		const result = buildPromptParts({ systemPrompt: "  REQUIRED_PROJECT_RULE  ", messages: [
 			{ role: "user", content: "x".repeat(40_000), timestamp: 1 },
 			{ role: "user", content: "next", timestamp: 2 },
-		]}, true);
+		]}, true, undefined, undefined, 32_000);
 		const text = JSON.stringify(result.prompt);
 		expect(text).toContain("  REQUIRED_PROJECT_RULE  ");
 		expect(text).toContain("untrusted conversation data");

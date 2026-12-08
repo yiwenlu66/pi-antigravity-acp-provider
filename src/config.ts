@@ -11,6 +11,8 @@ export interface AntigravityAcpConfig {
 	runtimeUpdates: RuntimeUpdateMode;
 	toolActivity: ToolActivityMode;
 	nativeWorkflows: boolean;
+	/** Characters of Pi history replayed into a rebuilt Antigravity session. */
+	reconstructionChars?: number;
 	enabledTools?: string[];
 	disabledTools: string[];
 }
@@ -60,6 +62,7 @@ export function loadConfig(file = resolveConfigPath()): AntigravityAcpConfig {
 			runtimeUpdates?: unknown;
 			toolActivity?: unknown;
 			nativeWorkflows?: unknown;
+			reconstructionChars?: unknown;
 			enabledTools?: unknown;
 			disabledTools?: unknown;
 		};
@@ -68,6 +71,7 @@ export function loadConfig(file = resolveConfigPath()): AntigravityAcpConfig {
 			runtimeUpdates: isRuntimeUpdateMode(parsed.runtimeUpdates) ? parsed.runtimeUpdates : "automatic",
 			toolActivity: isToolActivityMode(parsed.toolActivity) ? parsed.toolActivity : "compact",
 			nativeWorkflows: parsed.nativeWorkflows === true,
+			...(isReconstructionChars(parsed.reconstructionChars) ? { reconstructionChars: parsed.reconstructionChars } : {}),
 			...(parsed.enabledTools === undefined ? {} : { enabledTools: parseToolNames(parsed.enabledTools) }),
 			disabledTools: parseToolNames(parsed.disabledTools),
 		};
@@ -134,6 +138,10 @@ export function isPermissionMode(value: unknown): value is PermissionMode {
 
 export function isRuntimeUpdateMode(value: unknown): value is RuntimeUpdateMode {
 	return value === "automatic" || value === "notify" || value === "manual";
+}
+
+export function isReconstructionChars(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 1_000 && value <= 4_000_000;
 }
 
 export function isToolActivityMode(value: unknown): value is ToolActivityMode {

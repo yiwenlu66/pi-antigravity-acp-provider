@@ -57,7 +57,7 @@ import {
 } from "./mcp/bridge.js";
 import { resolveUtilityCwd, type PermissionMode, type ToolActivityMode } from "./config.js";
 import { resolveAcpModelId } from "./models.js";
-import { type PromptParts, buildPromptParts, currentSystemInstructions } from "./stream/context.js";
+import { type PromptParts, DEFAULT_RECONSTRUCTION_CHARS, buildPromptParts, currentSystemInstructions } from "./stream/context.js";
 import { PiEventWriter } from "./stream/pi-events.js";
 import { usageFromPrompt } from "./stream/usage.js";
 import { RuntimeMetrics } from "./status.js";
@@ -140,6 +140,8 @@ export interface AntigravityRuntimeOptions {
 	maxBindings?: number;
 	idleMs?: number;
 	toolActivityMode?: ToolActivityMode;
+	/** Characters of Pi history replayed into a rebuilt Antigravity session. */
+	reconstructionChars?: number;
 }
 
 export interface RuntimeSnapshot {
@@ -193,6 +195,7 @@ export class AntigravityRuntime {
 	private readonly sessionStore: AcpSessionStore | undefined;
 	private readonly maxBindings: number;
 	private readonly idleMs: number;
+	private readonly reconstructionChars: number;
 	private readonly metrics = new RuntimeMetrics();
 	private permissionMode: PermissionMode;
 	private toolActivityMode: ToolActivityMode;
@@ -212,6 +215,11 @@ export class AntigravityRuntime {
 		this.sessionStore = sessionStore ?? (this.ensureAgent ? new AcpSessionStore() : undefined);
 		this.maxBindings = positiveInt(options?.maxBindings ?? process.env.PI_ANTIGRAVITY_MAX_BINDINGS, DEFAULT_MAX_BINDINGS, 1);
 		this.idleMs = positiveInt(options?.idleMs ?? process.env.PI_ANTIGRAVITY_BINDING_IDLE_MS, DEFAULT_BINDING_IDLE_MS, 1);
+		this.reconstructionChars = positiveInt(
+			options?.reconstructionChars ?? process.env.PI_ANTIGRAVITY_RECONSTRUCTION_CHARS,
+			DEFAULT_RECONSTRUCTION_CHARS,
+			1_000,
+		);
 	}
 
 	stream(model: AntigravityModel, context: Context, options: SimpleStreamOptions = {}): PiEventWriter {
@@ -733,7 +741,7 @@ export class AntigravityRuntime {
 					unseenStart += 1;
 				}
 				const parts = adaptPromptToCapabilities(
-					buildPromptParts(context, fresh, unseenStart, replayFrom),
+					buildPromptParts(context, fresh, unseenStart, replayFrom, this.reconstructionChars),
 					binding.initialize,
 				);
 				await this.modeChanges;
