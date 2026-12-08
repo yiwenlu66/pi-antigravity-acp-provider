@@ -103,6 +103,7 @@ Settings live in `$PI_CODING_AGENT_DIR/antigravity-acp-provider/config.json` (de
 - `permissions`: `yolo` (default), `auto_edit`, or `default`
 - `runtimeUpdates`: `automatic` (default), `notify`, or `manual` — see [`docs/RUNTIME-UPDATES.md`](docs/RUNTIME-UPDATES.md)
 - `toolActivity`: `compact` (default), `off`, or `full`
+- `reconstructionChars`: `200000` (default) — characters of Pi history replayed into a rebuilt Antigravity session; see [`docs/COMPACTION.md`](docs/COMPACTION.md)
 - `nativeWorkflows`: `false` (default) — excludes `run_workflow` so Antigravity does not generate `skills/system/run-workflow/SKILL.md` in your workspace (see [upstream #1330](https://github.com/google-antigravity/antigravity-cli/issues/1330)). Set to `true` to let the tool lists below control its availability.
 - `enabledTools`: unset by default — allow only the listed Antigravity built-in tool IDs, e.g. `["search_web", "read_url_content"]`. An empty array or a non-array value disables all built-in tools and leaves Pi MCP tools available.
 - `disabledTools`: `[]` (default) — deny the listed Antigravity built-in tool IDs, e.g. `["run_command", "generate_image"]`. The denylist wins when both lists are set. `run_workflow` is added to it while `nativeWorkflows` is `false`.
@@ -134,6 +135,13 @@ A turn that fails with a provider error also carries one entry in the assistant 
 
 - Account quota exhausted: `{ reason: "account_exhausted", model, resetAt? }`, with `resetAt` as an ISO 8601 time.
 - Persistent 429 `RESOURCE_EXHAUSTED`: `{ reason: "rate_limited", retries, nextRetryMs? }`.
+
+## Compaction & context handoff
+
+Pi and Antigravity keep separate conversations, and ACP has no compact request, so a Pi compaction
+replaces the Antigravity session with a briefing rather than compacting it in place. Pi's compaction
+summary is always replayed; the budget, the truncation order, and the warming refusal are documented
+in [`docs/COMPACTION.md`](docs/COMPACTION.md).
 
 ## Reliability & diagnostics
 
