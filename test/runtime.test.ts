@@ -31,6 +31,25 @@ const model: Model<"antigravity-acp"> = {
 	maxTokens: 8_192,
 };
 
+describe("prompt-cache warming replays", () => {
+	it("refuses a disableContinuation replay instead of re-prompting the warm session", async () => {
+		let connections = 0;
+		const runtime = new AntigravityRuntime(() => {
+			connections += 1;
+			throw new Error("a replay must not open a connection");
+		});
+		const context: Context = { messages: [{ role: "user", content: "REQUEST", timestamp: 1 }] };
+		const message = await runtime.stream(model, context, {
+			disableContinuation: true,
+			maxTokens: 1,
+			sessionId: "pi-session",
+		}).stream.result();
+		expect(message.stopReason).toBe("error");
+		expect(message.errorMessage).toContain("cannot replay");
+		expect(connections).toBe(0);
+	});
+});
+
 describe("AntigravityRuntime", () => {
 	it("discovers and runs models on a config-options-only ACP server", async () => {
 		const runtime = new AntigravityRuntime(

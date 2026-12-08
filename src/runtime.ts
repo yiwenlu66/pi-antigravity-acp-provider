@@ -224,6 +224,16 @@ export class AntigravityRuntime {
 
 	stream(model: AntigravityModel, context: Context, options: SimpleStreamOptions = {}): PiEventWriter {
 		const writer = new PiEventWriter(model);
+		// Pi sets `disableContinuation` for replays such as prompt-cache warming, which must not use or
+		// record server-side continuation state. ACP cannot replay a request: the only session that
+		// could answer it is the warm one this call must not touch, and a fresh session would answer
+		// nothing that stays warm. Refusing keeps the warm binding's bookkeeping (message count and
+		// expected assistant fingerprint) intact and avoids a second, silently discarded answer.
+		if (options.disableContinuation === true) {
+			writer.fail(new AntigravityAcpError("invalid_input",
+				"Antigravity ACP cannot replay a request: the warm session is agent-owned, so prompt-cache warming is unsupported here"));
+			return writer;
+		}
 		// ACP has no mid-conversation system-message API. Replay Pi's prompt/tool
 		// deltas into a checkpoint; its fingerprint invalidates stale warm sessions.
 		try {
