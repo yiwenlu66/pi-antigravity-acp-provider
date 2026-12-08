@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { resolveConfigRoot } from "../config.js";
+import { resolveConfigRoot, resolvePiAgentDir } from "../config.js";
 import { AntigravityAcpError } from "./errors.js";
 import { parseAcpRetry } from "./quota.js";
 
@@ -122,5 +122,28 @@ export class AcpDiagnostics {
 				if (entry.file !== this.filePath) fs.rmSync(entry.file, { force: true });
 			}
 		} catch { /* Retention is best effort, including concurrent writers. */ }
+	}
+}
+
+/**
+ * One append-only line per abnormal ACP close, readable after the fact without enabling full
+ * diagnostics. It answers the only question a "connection closed" report leaves open: did the child
+ * exit on its own, or did this runtime close it, and why.
+ */
+export function recordClose(reason: string, detail: Record<string, string | number | boolean | null | undefined>): void {
+	try {
+		const directory = path.join(resolvePiAgentDir(), "antigravity-acp-provider");
+		fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+		const file = path.join(directory, "close-log.jsonl");
+		try {
+			if (fs.statSync(file).size > 256 * 1024) fs.rmSync(file, { force: true });
+		} catch {}
+		const fields = Object.entries(detail)
+			.filter(([, value]) => value !== undefined && value !== null)
+			.map(([key, value]) => `${JSON.stringify(key)}:${JSON.stringify(value)}`)
+			.join(",");
+		fs.appendFileSync(file, `{"t":"${new Date().toISOString()}","reason":${JSON.stringify(reason)},${fields}}\n`, { mode: 0o600 });
+	} catch {
+		// Diagnostics never change behaviour.
 	}
 }

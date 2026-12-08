@@ -28,6 +28,7 @@ import {
 	type AntigravityAuthHealth,
 } from "./acp/antigravity.js";
 import { AntigravityAcpConnection, type AntigravityConnectionOptions } from "./acp/connection.js";
+import { recordClose } from "./acp/diagnostics.js";
 import { providerAcpDirectory, providerAcpEnvironment } from "./acp/credential-storage.js";
 import { abortError, AntigravityAcpError, errorMessage } from "./acp/errors.js";
 import { quotaExhaustion } from "./acp/quota.js";
@@ -113,6 +114,10 @@ interface Binding {
 	omittedTools: ToolOmission[];
 	turnCompletion: Promise<void> | undefined;
 	abortRequested: boolean;
+	/** Why this runtime closed the connection, when it did so itself. */
+	closeReason?: string | undefined;
+	/** A drop arrived while a turn was streaming: close after that turn instead of under it. */
+	closeWhenIdle?: string | undefined;
 	piSessionId: string | undefined;
 	restored: boolean;
 	lastUsedAt: number;
@@ -854,7 +859,12 @@ export class AntigravityRuntime {
 				if ((binding.permission || binding.pendingTools.size > 0) && (binding.writer ?? writer).finished) {
 					this.commitProgress(binding, (binding.writer ?? writer).message);
 				}
-				if (isAbort(error) || binding.abortRequested) abortTurn(binding);
+				// The ACP SDK reports any transport closure as a bare "ACP connection closed" Error. Say
+				// which closure it was, so a stuck session explains itself instead of looking mysterious.
+				const failure = error instanceof Error && error.message === "ACP connection closed" && binding.closeReason
+					? new AntigravityAcpError("process_exit", `Antigravity ACP connection closed (${binding.closeReason})`)
+					: error;
+				if (isAbort(failure) || binding.abortRequested) abortTurn(binding);
 				// Evict closing connections before failing the stream can wake a retry. A process that
 				// died on its own also invalidates the saved ACP session: leaving that id behind is what
 				// made every later turn fail against the same dead session. The exit can arrive as the
@@ -864,8 +874,8 @@ export class AntigravityRuntime {
 				if (selfExit || isConnectionDead(binding.connection)) {
 					await this.dropBinding(key, binding, selfExit);
 				}
-				binding.writer?.fail(error, isAbort(error));
-				throw error;
+				binding.writer?.fail(failure, isAbort(failure));
+				throw failure;
 			} finally {
 				if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
 				// ACP can time out before Pi's tool finishes; replay late results in a new prompt, not a dead continuation.
@@ -878,6 +888,12 @@ export class AntigravityRuntime {
 				this.touchBinding(binding);
 				release();
 				if (this.queues.get(key) === queue) this.queues.delete(key);
+				if (binding.closeWhenIdle && binding.closeReason === undefined) {
+					binding.closeReason = binding.closeWhenIdle;
+					binding.closeWhenIdle = undefined;
+					recordClose(binding.closeReason, { key: binding.key, session: binding.session.sessionId, deferred: true });
+					await Promise.allSettled([binding.connection.close(), binding.bridge?.close() ?? Promise.resolve()]);
+				}
 				if (!persistent) await this.dropBinding(key, binding);
 				else if (this.bindings.size > this.maxBindings) void this.evictForCapacity();
 			}
@@ -899,7 +915,10 @@ export class AntigravityRuntime {
 			abortTurn(binding);
 			void binding.connection.cancel(binding.session.sessionId).catch(() => undefined);
 			killTimer = setTimeout(() => {
-				if (binding.turnCompletion === completion) void binding.connection.close();
+				if (binding.turnCompletion === completion) {
+					binding.closeReason = "the prompt was cancelled and did not stop within the grace period";
+					void binding.connection.close();
+				}
 			}, 1_500);
 			killTimer.unref?.();
 		};
@@ -1095,7 +1114,12 @@ export class AntigravityRuntime {
 				if (this.bindings.get(key) === entryPromise) this.bindings.delete(key);
 				// A process that exited on its own leaves an ACP session that cannot be resumed; one we
 				// closed (timeout, eviction, shutdown) can still be restored by Pi's retry.
-				if (!connection.closeRequested && createdBinding.piSessionId) this.sessionStore?.remove(createdBinding.piSessionId);
+				if (connection.closeRequested) {
+					recordClose("this runtime closed the process", { key, session: createdBinding.session.sessionId });
+				} else {
+					recordClose("the process exited on its own", { key, session: createdBinding.session.sessionId });
+					if (createdBinding.piSessionId) this.sessionStore?.remove(createdBinding.piSessionId);
+				}
 			}).catch(() => undefined);
 			return createdBinding;
 		} catch (error) {
@@ -1257,8 +1281,17 @@ export class AntigravityRuntime {
 		if (current && (entryPromise ? entryPromise === current : (await current.catch(() => undefined)) === binding && this.bindings.get(key) === current)) {
 			this.bindings.delete(key);
 		}
+		if (binding.turnCompletion && !binding.connection.closed) {
+			// Closing the transport under a running prompt is what surfaces as "ACP connection closed"
+			// in the middle of a turn. The binding is already out of the map, so nothing can reuse it;
+			// the turn's own finally closes the process.
+			binding.closeWhenIdle = binding.closeWhenIdle ?? "the binding was dropped during the turn";
+			return;
+		}
 		cancelPermission(binding);
 		cancelPiTools(binding, "Antigravity session closed before Pi returned the tool result");
+		binding.closeReason = "the binding was dropped";
+		recordClose(binding.closeReason, { key: binding.key, session: binding.session.sessionId, removeSaved });
 		await Promise.allSettled([binding.connection.close(), binding.bridge?.close() ?? Promise.resolve()]);
 	}
 
