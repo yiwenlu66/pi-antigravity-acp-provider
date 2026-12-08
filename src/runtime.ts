@@ -637,7 +637,7 @@ export class AntigravityRuntime {
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
 				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
 			} else if (isConnectionDead(binding.connection)) {
-				await this.dropBinding(key, binding, isProcessGone(binding.connection));
+				await this.dropBinding(key, binding, binding.connection.closed);
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
 				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
 			}
@@ -737,7 +737,7 @@ export class AntigravityRuntime {
 							binding.historyFingerprint ||
 						isConnectionDead(binding.connection)
 					) {
-						await this.dropBinding(key, binding, isProcessGone(binding.connection));
+						await this.dropBinding(key, binding, binding.connection.closed);
 						this.assertSessionEpoch(key, epoch, sessionEpoch);
 						binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
 					}
@@ -799,7 +799,7 @@ export class AntigravityRuntime {
 						onTurnAbort = undefined;
 						break;
 					}
-					await this.dropBinding(key, binding, isProcessGone(binding.connection));
+					await this.dropBinding(key, binding, binding.connection.closed);
 					if (attempt++ > 0) {
 						throw new AntigravityAcpError("process_exit", "Antigravity ACP connection closed before prompting");
 					}
@@ -871,8 +871,15 @@ export class AntigravityRuntime {
 				// error before the process reports itself dead, so the error code counts too.
 				const selfExit = isProcessGone(binding.connection) ||
 					(error instanceof AntigravityAcpError && error.code === "process_exit");
-				if (selfExit || isConnectionDead(binding.connection)) {
-					await this.dropBinding(key, binding, selfExit);
+				// A dead transport always invalidates the saved ACP session — including one this runtime
+				// closed itself. Keeping that id is what made the next turn resume an ACP session whose
+				// process no longer exists and fail in milliseconds with the SDK's bare "connection
+				// closed", on every attempt.
+				// A prompt that timed out is the one closure that keeps its record: the ACP session is
+				// intact, and Pi's retry restores the conversation from it.
+				const timedOut = error instanceof AntigravityAcpError && error.code === "timeout";
+				if (isConnectionDead(binding.connection) || selfExit) {
+					await this.dropBinding(key, binding, !timedOut);
 				}
 				binding.writer?.fail(failure, isAbort(failure));
 				throw failure;

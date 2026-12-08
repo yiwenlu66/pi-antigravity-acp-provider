@@ -1,6 +1,6 @@
 {
   "name": "pi-antigravity-acp-provider",
-  "version": "0.1.28",
+  "version": "0.1.29",
   "description": "First-class Google Antigravity ACP provider for Pi",
   "type": "module",
   "license": "MIT",
