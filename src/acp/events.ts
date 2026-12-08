@@ -5,6 +5,7 @@ export type AcpActivity =
 	| { type: "thought"; delta: string }
 	| { type: "tool"; text: string; compactText: string; isUpdate: boolean }
 	| { type: "plan"; text: string }
+	| { type: "compaction"; text: string }
 	| { type: "usage"; used: number }
 	| { type: "unknown"; updateType: string };
 
@@ -50,6 +51,17 @@ export function mapSessionUpdate(notification: SessionNotification): AcpActivity
 			const lines = update.entries.map((entry) => `- [${entry.status}] ${clean(entry.content)}`);
 			return lines.length ? [{ type: "plan", text: `\n[Antigravity plan]\n${lines.join("\n")}\n` }] : [];
 		}
+		case "compaction_update": {
+			// Antigravity compacting its own session is invisible to Pi: the bridge's warm session keeps
+			// its own context, and Pi's deltas still apply, so this is information, not a state change.
+			const status = update.status ? ` — ${clean(update.status)}` : "";
+			const error = typeof update.error === "string" && update.error ? `\n${clean(update.error)}` : "";
+			return [{ type: "compaction", text: `\n[Antigravity compacted its session context${status}]${error}\n` }];
+		}
+		case "compaction_summary_chunk":
+			// The chunks are the agent's own replacement context, not something Pi can merge; the
+			// lifecycle line above is the actionable signal, so the content is not replayed into Pi.
+			return [];
 		case "usage_update":
 			// Sent once per inference with the context size after it; session setup reports 0.
 			return update.used > 0 ? [{ type: "usage", used: update.used }] : [];

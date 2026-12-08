@@ -1210,6 +1210,8 @@ export class AntigravityRuntime {
 				} else if (this.toolActivityMode === "compact" && !activity.isUpdate) {
 					binding.writer.thinking(activity.compactText);
 				}
+			} else if (activity.type === "compaction") {
+				binding.writer.thinking(activity.text);
 			} else if (activity.type === "usage") {
 				binding.contextUsed = activity.used;
 				binding.inferences += 1;

@@ -124,6 +124,25 @@ describe("PiEventWriter", () => {
 	});
 });
 
+describe("mapSessionUpdate compaction", () => {
+	it("surfaces Antigravity compacting its own session", async () => {
+		const { mapSessionUpdate } = await import("../src/acp/events.js");
+		expect(mapSessionUpdate({
+			sessionId: "s1",
+			update: { sessionUpdate: "compaction_update", compactionId: "c-1", status: "completed" },
+		})).toEqual([{ type: "compaction", text: "\n[Antigravity compacted its session context — completed]\n" }]);
+		const failed = mapSessionUpdate({
+			sessionId: "s1",
+			update: { sessionUpdate: "compaction_update", compactionId: "c-2", status: "failed", error: "overflow" },
+		});
+		expect(failed).toEqual([{ type: "compaction", text: "\n[Antigravity compacted its session context — failed]\noverflow\n" }]);
+		expect(mapSessionUpdate({
+			sessionId: "s1",
+			update: { sessionUpdate: "compaction_summary_chunk", compactionId: "c-1", content: { type: "text", text: "summary" } },
+		})).toEqual([]);
+	});
+});
+
 describe("mapSessionUpdate tool activity", () => {
 	it("normalizes multiline tool_call titles into single-line compactText and marks updates", async () => {
 		const { mapSessionUpdate } = await import("../src/acp/events.js");
