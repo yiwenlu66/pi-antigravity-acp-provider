@@ -108,6 +108,8 @@ interface Binding {
 	/** Latest `usage_update.used` and the inference count of the running ACP prompt. */
 	contextUsed: number | undefined;
 	inferences: number;
+	/** A `usage_update` that landed when no unfinished writer could record it; handed to the next slice. */
+	pendingContextUsed?: number | undefined;
 	toolBatchTimer: ReturnType<typeof setTimeout> | undefined;
 	bridge: PiMcpBridge | undefined;
 	toolFingerprint: string;
@@ -673,6 +675,14 @@ export class AntigravityRuntime {
 					binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
 				} else {
 					binding.writer = writer;
+					if (binding.pendingContextUsed !== undefined) {
+						// A usage_update that arrived while the previous slice was already finished (or before
+						// this writer existed) belongs to the context this slice continues from. Never copy the
+						// already-reported `contextUsed` here: stamping it would suppress Pi core's trailing-
+						// token estimation for the tool result this slice is about to receive.
+						writer.message.usage.totalTokens = binding.pendingContextUsed;
+						binding.pendingContextUsed = undefined;
+					}
 					this.touchBinding(binding);
 					this.noteContinuationInstructions(binding, context);
 					binding.pendingContextCount = context.messages.length;
@@ -781,6 +791,7 @@ export class AntigravityRuntime {
 						binding.pendingContextFingerprint = messagesFingerprint(context.messages);
 						binding.contextUsed = undefined;
 						binding.inferences = 0;
+						binding.pendingContextUsed = undefined;
 						binding.turnCompletion = new Promise<void>((resolve) => {
 							completeTurn = resolve;
 						});
@@ -908,6 +919,7 @@ export class AntigravityRuntime {
 				binding.turnCompletion = undefined;
 				binding.abortRequested = false;
 				binding.writer = undefined;
+				binding.pendingContextUsed = undefined;
 				this.touchBinding(binding);
 				release();
 				if (this.queues.get(key) === queue) this.queues.delete(key);
@@ -1112,6 +1124,7 @@ export class AntigravityRuntime {
 				pendingTools: new Map(),
 				contextUsed: undefined,
 				inferences: 0,
+				pendingContextUsed: undefined,
 				toolBatchTimer: undefined,
 				bridge,
 				toolFingerprint: piToolFingerprint(tools),
@@ -1271,23 +1284,34 @@ export class AntigravityRuntime {
 			void this.invalidateBinding(binding, "Antigravity changed the permission mode unexpectedly").catch(() => undefined);
 			return;
 		}
-		if (!binding.writer) return;
+		// A parked turn keeps its finished slice in `binding.writer` while Pi executes a tool or answers
+		// a permission request, and a mid-turn writer is never absent. Only a fully idle binding (no
+		// turn in flight) may drop notifications wholesale: a usage_update that no unfinished slice can
+		// record must survive until the continuation slice exists, not vanish with the finished one.
+		if (!binding.writer && binding.turnCompletion === undefined) return;
 		for (const activity of mapSessionUpdate(notification)) {
-			if (activity.type === "text") binding.writer.text(activity.delta);
-			else if (activity.type === "thought") binding.writer.thinking(activity.delta);
-			else if (activity.type === "plan") binding.writer.thinking(activity.text);
-			else if (activity.type === "tool") {
-				if (this.toolActivityMode === "full") {
-					binding.writer.thinking(activity.text);
-				} else if (this.toolActivityMode === "compact" && !activity.isUpdate) {
-					binding.writer.thinking(activity.compactText);
-				}
-			} else if (activity.type === "compaction") {
-				binding.writer.thinking(activity.text);
-			} else if (activity.type === "usage") {
+			if (activity.type === "usage") {
 				binding.contextUsed = activity.used;
 				binding.inferences += 1;
-				if (!binding.writer.finished) binding.writer.message.usage.totalTokens = activity.used;
+				if (binding.writer && !binding.writer.finished) {
+					binding.writer.message.usage.totalTokens = activity.used;
+					binding.pendingContextUsed = undefined;
+				} else {
+					binding.pendingContextUsed = activity.used;
+				}
+			} else if (binding.writer) {
+				if (activity.type === "text") binding.writer.text(activity.delta);
+				else if (activity.type === "thought") binding.writer.thinking(activity.delta);
+				else if (activity.type === "plan") binding.writer.thinking(activity.text);
+				else if (activity.type === "tool") {
+					if (this.toolActivityMode === "full") {
+						binding.writer.thinking(activity.text);
+					} else if (this.toolActivityMode === "compact" && !activity.isUpdate) {
+						binding.writer.thinking(activity.compactText);
+					}
+				} else if (activity.type === "compaction") {
+					binding.writer.thinking(activity.text);
+				}
 			}
 		}
 	}

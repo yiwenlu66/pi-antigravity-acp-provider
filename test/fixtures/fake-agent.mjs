@@ -30,6 +30,10 @@ let authMode = process.env.GEMINI_API_KEY ? "environment key" : "Google account"
 let resumeAfterPermission;
 // Set while a bridge call and a permission request from the same inference are both outstanding.
 let resolveMixedPermission;
+// "parked usage" scenarios: chain a second permission park with no new usage_update, so the
+// continuation slice can only show the update that arrived while the previous slice was finished.
+let parkedUsageChain = false;
+let parkedUsagePromptId;
 
 for await (const line of rl) {
 	if (!line.trim()) continue;
@@ -75,6 +79,18 @@ for await (const line of rl) {
 	} else if (id === "permission-1" && method === undefined) {
 		if (permissionPromptId === undefined) continue;
 		const decision = message.result?.outcome?.outcome ?? "cancelled";
+		if (parkedUsageChain) {
+			// Park again with no usage_update: the second slice's context size can only come from the
+			// update the runtime held back while this slice was already finished.
+			parkedUsageChain = false;
+			permissionPromptId = undefined;
+			send({ jsonrpc: "2.0", id: "permission-2", method: "session/request_permission", params: {
+				sessionId: "fake-session",
+				toolCall: { toolCallId: "parked-usage-tool-2", title: "Run native command", kind: "execute" },
+				options: [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }],
+			} });
+			continue;
+		}
 		send({
 			jsonrpc: "2.0",
 			method: "session/update",
@@ -85,6 +101,20 @@ for await (const line of rl) {
 		});
 		send({ jsonrpc: "2.0", id: permissionPromptId, result: { stopReason: "end_turn" } });
 		permissionPromptId = undefined;
+	} else if (id === "permission-2" && method === undefined) {
+		const decision = message.result?.outcome?.outcome ?? "cancelled";
+		send({
+			jsonrpc: "2.0",
+			method: "session/update",
+			params: {
+				sessionId: "fake-session",
+				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Chained: ${decision}` } },
+			},
+		});
+		if (parkedUsagePromptId !== undefined) {
+			send({ jsonrpc: "2.0", id: parkedUsagePromptId, result: { stopReason: "end_turn" } });
+			parkedUsagePromptId = undefined;
+		}
 	} else if (method === "initialize") {
 		formElicitation = params.clientCapabilities?.elicitation?.form !== undefined;
 		if (scenario === "diagnostic-signals") {
@@ -547,6 +577,36 @@ for await (const line of rl) {
 			notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hello" } });
 			send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn",
 				usage: { inputTokens: 600, cachedReadTokens: 400, outputTokens: 200, thoughtTokens: 50, totalTokens: 1200 } } });
+			continue;
+		}
+		if (text.startsWith("parked usage")) {
+			// The runtime parks the slice the moment session/request_permission lands, so a usage_update
+			// sent right after it can only reach the NEXT slice — or none, until one exists.
+			const variant = text.slice("parked usage".length).trim();
+			const request = { jsonrpc: "2.0", id: "permission-1", method: "session/request_permission", params: {
+				sessionId: params.sessionId,
+				toolCall: { toolCallId: "parked-usage-tool-1", title: "Run native command", kind: "execute" },
+				options: [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }],
+			} };
+			permissionPromptId = id;
+			parkedUsagePromptId = id;
+			parkedUsageChain = variant !== "abandon";
+			if (variant === "again") {
+				// Fresh prompt on the same binding: no usage_update at all this turn.
+				send(request);
+			} else if (variant === "before") {
+				// Delivered while the slice is still open: slice one reports 1600 itself.
+				usageUpdate(1600);
+				send(request);
+			} else {
+				send(request);
+				usageUpdate(74510);
+				if (variant === "abandon") {
+					// End the prompt with the permission still parked; Pi never resumes this turn.
+					permissionPromptId = undefined;
+					send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+				}
+			}
 			continue;
 		}
 		if (!continuing && text.includes("hang")) {

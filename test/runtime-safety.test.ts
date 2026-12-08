@@ -51,6 +51,11 @@ function turn(runtime: AntigravityRuntime, messages: Context["messages"], sessio
 	return drain(runtime.stream(model, { messages }, { sessionId, apiKey: "test-key" }));
 }
 const user = (content: string, timestamp = 1): Context["messages"][number] => ({ role: "user", content, timestamp });
+function permissionResult(call: { id: string }, timestamp: number): Context["messages"][number] {
+	return { role: "toolResult", toolCallId: call.id, toolName: PERMISSION_TOOL_NAME,
+		content: [{ type: "text", text: "Allowed" }], isError: false, timestamp,
+		details: { kind: PERMISSION_RESULT_KIND, requestId: call.id, optionId: "allow-once", cancelled: false } };
+}
 
 // Synthetic ACP processes only: no Google account or real agent actions.
 describe("permission policy and lifecycle", () => {
@@ -235,6 +240,82 @@ describe("context size from usage_update", () => {
 		expect(final.stopReason).toBe("stop");
 		expect(final.usage).toMatchObject({ output: 200, totalTokens: 1800 });
 		expect(isContextOverflow(final, 1800)).toBe(false);
+	});
+
+	// The parked slice ends with done("toolUse") the moment the permission request lands; a
+	// usage_update sent right after it can reach no slice until Pi resumes with a new writer.
+	it("delivers a usage_update that arrives while the parked slice is finished to the continuation slice", async () => {
+		const { runtime } = setup();
+		const first = await drain(runtime.stream(model, { messages: [user("parked usage")] }, { sessionId: "parked-usage", apiKey: "test-key" }));
+		expect(first.stopReason).toBe("toolUse");
+		expect(first.usage.totalTokens).toBe(0);
+		const call = first.content.find((block) => block.type === "toolCall");
+		if (call?.type !== "toolCall") throw new Error("missing permission call");
+
+		// Let the parked-window usage_update (74510) land before Pi resumes.
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		const second = await drain(runtime.stream(model, { messages: [user("parked usage"), first, permissionResult(call, 2)] }, { sessionId: "parked-usage", apiKey: "test-key" }));
+		expect(second.stopReason).toBe("toolUse");
+		expect(second.usage.totalTokens).toBe(74510);
+		const chained = second.content.find((block) => block.type === "toolCall");
+		if (chained?.type !== "toolCall") throw new Error("missing chained permission call");
+
+		const third = await drain(runtime.stream(model, { messages: [user("parked usage"), first, permissionResult(call, 2), second, permissionResult(chained, 3)] }, { sessionId: "parked-usage", apiKey: "test-key" }));
+		expect(third.stopReason).toBe("stop");
+		expect(third.usage.totalTokens).toBe(74510);
+	});
+
+	it("does not re-stamp a usage_update the finished slice already recorded onto the continuation", async () => {
+		const { runtime } = setup();
+		const first = await drain(runtime.stream(model, { messages: [user("parked usage before")] }, { sessionId: "parked-usage-plain", apiKey: "test-key" }));
+		expect(first.stopReason).toBe("toolUse");
+		expect(first.usage.totalTokens).toBe(1600);
+		const call = first.content.find((block) => block.type === "toolCall");
+		if (call?.type !== "toolCall") throw new Error("missing permission call");
+
+		// No new usage_update arrives after slice one: the continuation starts at zero, and only the
+		// prompt-end reconciliation may carry the latest context size.
+		const second = await drain(runtime.stream(model, { messages: [user("parked usage before"), first, permissionResult(call, 2)] }, { sessionId: "parked-usage-plain", apiKey: "test-key" }));
+		expect(second.stopReason).toBe("toolUse");
+		expect(second.usage.totalTokens).toBe(0);
+		const chained = second.content.find((block) => block.type === "toolCall");
+		if (chained?.type !== "toolCall") throw new Error("missing chained permission call");
+
+		const third = await drain(runtime.stream(model, { messages: [user("parked usage before"), first, permissionResult(call, 2), second, permissionResult(chained, 3)] }, { sessionId: "parked-usage-plain", apiKey: "test-key" }));
+		expect(third.stopReason).toBe("stop");
+		expect(third.usage.totalTokens).toBe(1600);
+	});
+
+	it("resets pending usage with the fresh prompt so an abandoned turn cannot leak into the next", async () => {
+		const { runtime } = setup();
+		const abandoned = await drain(runtime.stream(model, { messages: [user("parked usage abandon")] }, { sessionId: "parked-usage-reset", apiKey: "test-key" }));
+		// The slice parked as toolUse and stays terminal; the prompt still resolved (reconciliation below).
+		expect(abandoned.stopReason).toBe("toolUse");
+		// The held-back update reconciles into the abandoned slice at prompt end.
+		await vi.waitFor(() => expect(abandoned.usage.totalTokens).toBe(74510));
+
+		// A fresh prompt on the same binding runs with no usage_update at all: neither its parked
+		// slice, its continuation slices, nor its final slice may inherit the abandoned turn's 74510.
+		const messages = [user("parked usage abandon"), abandoned, user("parked usage again", 2)];
+		const restarted = await drain(runtime.stream(model, { messages }, { sessionId: "parked-usage-reset", apiKey: "test-key" }));
+		expect(restarted.stopReason).toBe("toolUse");
+		expect(restarted.usage.totalTokens).toBe(0);
+		const call = restarted.content.find((block) => block.type === "toolCall");
+		if (call?.type !== "toolCall") throw new Error("missing permission call");
+
+		// The fresh prompt's first continuation slice is the one a stale pending value would be
+		// stamped onto before any reconciliation can hide it, so it must also start at zero.
+		const chained = await drain(runtime.stream(model, { messages: [...messages, restarted, permissionResult(call, 3)] }, { sessionId: "parked-usage-reset", apiKey: "test-key" }));
+		expect(chained.stopReason).toBe("toolUse");
+		expect(chained.usage.totalTokens).toBe(0);
+		const chainedCall = chained.content.find((block) => block.type === "toolCall");
+		if (chainedCall?.type !== "toolCall") throw new Error("missing chained permission call");
+
+		const resumed = await drain(runtime.stream(model, { messages: [...messages, restarted, permissionResult(call, 3), chained, permissionResult(chainedCall, 4)] }, { sessionId: "parked-usage-reset", apiKey: "test-key" }));
+		expect(resumed.stopReason).toBe("stop");
+		// The fresh prompt's own response carries no usage at all, so zero proves the abandoned
+		// turn's 74510 never leaked into this prompt's context accounting.
+		expect(resumed.usage.totalTokens).toBe(0);
 	});
 
 	it("removes the double-counted cache read on a single-inference prompt", async () => {
