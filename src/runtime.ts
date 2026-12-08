@@ -1309,12 +1309,12 @@ export class AntigravityRuntime {
 			// Closing the transport under a running prompt is what surfaces as "ACP connection closed"
 			// in the middle of a turn. The binding is already out of the map, so nothing can reuse it;
 			// the turn's own finally closes the process.
-			binding.closeWhenIdle = binding.closeWhenIdle ?? "the binding was dropped during the turn";
+			binding.closeWhenIdle = binding.closeWhenIdle ?? binding.closeReason ?? "the binding was dropped during the turn";
 			return;
 		}
 		cancelPermission(binding);
 		cancelPiTools(binding, "Antigravity session closed before Pi returned the tool result");
-		binding.closeReason = "the binding was dropped";
+		binding.closeReason = binding.closeReason ?? "the binding was dropped";
 		recordClose(binding.closeReason, { key: binding.key, session: binding.session.sessionId, removeSaved });
 		await Promise.allSettled([binding.connection.close(), binding.bridge?.close() ?? Promise.resolve()]);
 	}
