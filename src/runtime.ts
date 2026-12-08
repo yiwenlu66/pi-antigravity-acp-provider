@@ -580,7 +580,7 @@ export class AntigravityRuntime {
 			})]);
 			clearTimeout(timer);
 		}
-		await this.dropBinding(key, binding, false);
+		await this.dropBinding(key, binding, false, "the Pi session shut down and took its ACP binding with it");
 	}
 
 	private async closeBindings(): Promise<void> {
@@ -656,7 +656,7 @@ export class AntigravityRuntime {
 				// Returning a tool result would let the old prompt run on without the
 				// steer. Reconstruct with the result in history and the steer as input.
 				replayFrom = parkedStart;
-				await this.invalidateBinding(binding);
+				await this.invalidateBinding(binding, "Pi steered while Antigravity had Pi tool calls parked");
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
 			} else if (parked) {
 				const permission = binding.permission;
@@ -911,8 +911,8 @@ export class AntigravityRuntime {
 				this.touchBinding(binding);
 				release();
 				if (this.queues.get(key) === queue) this.queues.delete(key);
-				if (binding.closeWhenIdle && binding.closeReason === undefined) {
-					binding.closeReason = binding.closeWhenIdle;
+				if (binding.closeWhenIdle) {
+					binding.closeReason = binding.closeReason ?? binding.closeWhenIdle;
 					binding.closeWhenIdle = undefined;
 					recordClose(binding.closeReason, { key: binding.key, session: binding.session.sessionId, deferred: true });
 					await Promise.allSettled([binding.connection.close(), binding.bridge?.close() ?? Promise.resolve()]);
@@ -987,7 +987,7 @@ export class AntigravityRuntime {
 			if (!existing) break;
 			const resolved = await existing;
 			if (resolved.credentialId !== credentialId) {
-				await this.invalidateBinding(resolved);
+				await this.invalidateBinding(resolved, "the credential changed");
 				continue;
 			}
 			if (!isConnectionDead(resolved.connection)) {
@@ -1268,7 +1268,7 @@ export class AntigravityRuntime {
 		if ((notification.update.sessionUpdate === "config_option_update" || notification.update.sessionUpdate === "current_mode_update") &&
 			this.confirmedMode(binding, expected) !== this.permissionMode) {
 			binding.writer?.fail(new AntigravityAcpError("protocol", "Antigravity changed the permission mode unexpectedly; session closed"), false);
-			void this.invalidateBinding(binding).catch(() => undefined);
+			void this.invalidateBinding(binding, "Antigravity changed the permission mode unexpectedly").catch(() => undefined);
 			return;
 		}
 		if (!binding.writer) return;
@@ -1292,7 +1292,8 @@ export class AntigravityRuntime {
 		}
 	}
 
-	private async dropBinding(key: string, binding: Binding, removeSaved = false): Promise<void> {
+	private async dropBinding(key: string, binding: Binding, removeSaved = false, why?: string): Promise<void> {
+		if (why !== undefined) binding.closeReason = binding.closeReason ?? why;
 		this.resolvedBindings.delete(binding);
 		this.syncIdleCleanupTimer();
 		const entryPromise = this.bindingPromises.get(binding);
@@ -1362,7 +1363,7 @@ export class AntigravityRuntime {
 			const expired = [...this.resolvedBindings].filter(
 				(binding) => this.isBindingIdle(binding) && now - binding.lastUsedAt >= this.idleMs,
 			);
-			await Promise.all(expired.map((binding) => this.dropBinding(binding.key, binding, false)));
+			await Promise.all(expired.map((binding) => this.dropBinding(binding.key, binding, false, "the binding expired after idling")));
 		});
 	}
 
@@ -1374,7 +1375,7 @@ export class AntigravityRuntime {
 				.filter((binding) => this.isBindingIdle(binding))
 				.sort((left, right) => left.lastUsedAt - right.lastUsedAt || left.lastUsedSeq - right.lastUsedSeq)
 				.slice(0, excess);
-			await Promise.all(candidates.map((binding) => this.dropBinding(binding.key, binding, false)));
+			await Promise.all(candidates.map((binding) => this.dropBinding(binding.key, binding, false, "the binding was evicted to stay under the binding limit")));
 		});
 	}
 
@@ -1392,9 +1393,9 @@ export class AntigravityRuntime {
 		}
 	}
 
-	private async invalidateBinding(binding: Binding): Promise<void> {
+	private async invalidateBinding(binding: Binding, why = "the permission mode or tool set changed"): Promise<void> {
 		if (binding.turnCompletion) abortTurn(binding);
-		await this.dropBinding(binding.key, binding, true);
+		await this.dropBinding(binding.key, binding, true, why);
 	}
 
 	private createConnection(options: AntigravityConnectionOptions, apiKey?: string): AntigravityAcpConnection {
