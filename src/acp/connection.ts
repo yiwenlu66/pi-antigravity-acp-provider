@@ -385,6 +385,11 @@ export class AntigravityAcpConnection {
 		return this.closePromise !== undefined || this.connection.signal.aborted || !this.process.alive;
 	}
 
+	/** True once this runtime asked the process to close, rather than the child ending on its own. */
+	get closeRequested(): boolean {
+		return this.closePromise !== undefined;
+	}
+
 	get diagnosticsPath(): string | undefined {
 		return this.diagnostics.filePath;
 	}

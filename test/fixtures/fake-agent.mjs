@@ -290,6 +290,16 @@ for await (const line of rl) {
 			send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
 			continue;
 		}
+		// A session whose Antigravity process dies: once (marker file absent, then present) or on
+		// every prompt, so tests can exercise the recovery path and its exhausted case.
+		if (process.env.FAKE_AGENT_EXIT_AFTER_PROMPT === "1") {
+			setTimeout(() => process.exit(1), 25);
+		}
+		if (process.env.FAKE_AGENT_CRASH_ON_PROMPT_ALWAYS === "1") process.exit(1);
+		if (process.env.FAKE_AGENT_CRASH_ON_FIRST_PROMPT) {
+			const marker = process.env.FAKE_AGENT_CRASH_ON_FIRST_PROMPT;
+			if (!fs.existsSync(marker)) { fs.writeFileSync(marker, "crashed"); process.exit(1); }
+		}
 		// Handoffs carry the original request explicitly, but tell the agent not
 		// to repeat completed actions. Model that instruction rather than treating
 		// scenario keywords in the replayed request as a fresh tool invocation.

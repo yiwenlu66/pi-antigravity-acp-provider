@@ -3,6 +3,7 @@ import type {
 	CreateElicitationRequest,
 	CreateElicitationResponse,
 	InitializeResponse,
+	PromptResponse,
 	RequestPermissionRequest,
 	RequestPermissionResponse,
 	SessionNotification,
@@ -631,7 +632,7 @@ export class AntigravityRuntime {
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
 				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
 			} else if (isConnectionDead(binding.connection)) {
-				await this.dropBinding(key, binding, false);
+				await this.dropBinding(key, binding, isProcessGone(binding.connection));
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
 				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
 			}
@@ -711,80 +712,94 @@ export class AntigravityRuntime {
 			let completeTurn: (() => void) | undefined;
 			let onTurnAbort: (() => void) | undefined;
 			try {
-				await this.modeChanges;
-				this.assertSessionEpoch(key, epoch, sessionEpoch);
-				// A queued caller may hold an obsolete binding after shutdown/mode changes.
-				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
-				if (
-					binding.needsReconstruction || binding.mode !== this.permissionMode ||
-					this.confirmedMode(binding) !== this.permissionMode ||
-					binding.toolFingerprint !== piToolFingerprint(tools) ||
-					context.messages.length < binding.messageCount ||
-					messagesFingerprint(context.messages.slice(0, binding.messageCount)) !==
-						binding.historyFingerprint
-				) {
-					await this.dropBinding(key, binding, true);
+				// A connection that died between turns (or during a resumed session's setup) is not a
+				// reason to fail the next turn: the saved ACP session id is dropped and the turn starts a
+				// new Antigravity session, once. Reusing the dead id is what made this failure stick.
+				let attempt = 0;
+				let parts!: PromptParts;
+				let response!: PromptResponse;
+				for (;;) {
+					await this.modeChanges;
 					this.assertSessionEpoch(key, epoch, sessionEpoch);
+					// A queued caller may hold an obsolete binding after shutdown/mode changes.
 					binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
-				}
-				binding.writer = writer;
-				if (binding.modelId !== acpModelId) {
-					try {
-						await binding.connection.setModel(binding.session.sessionId, acpModelId, options.signal);
-						binding.modelId = acpModelId;
-					} catch (error) {
-						// A split selection can change the base before effort fails. Neither
-						// the warm cache nor its saved session is trustworthy after failure.
-						await this.invalidateBinding(binding);
-						throw error;
+					if (
+						binding.needsReconstruction || binding.mode !== this.permissionMode ||
+						this.confirmedMode(binding) !== this.permissionMode ||
+						binding.toolFingerprint !== piToolFingerprint(tools) ||
+						context.messages.length < binding.messageCount ||
+						messagesFingerprint(context.messages.slice(0, binding.messageCount)) !==
+							binding.historyFingerprint ||
+						isConnectionDead(binding.connection)
+					) {
+						await this.dropBinding(key, binding, isProcessGone(binding.connection));
+						this.assertSessionEpoch(key, epoch, sessionEpoch);
+						binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
 					}
-				}
+					binding.writer = writer;
+					if (binding.modelId !== acpModelId) {
+						try {
+							await binding.connection.setModel(binding.session.sessionId, acpModelId, options.signal);
+							binding.modelId = acpModelId;
+						} catch (error) {
+							// A split selection can change the base before effort fails. Neither
+							// the warm cache nor its saved session is trustworthy after failure.
+							await this.invalidateBinding(binding);
+							throw error;
+						}
+					}
 
-				const fresh = binding.messageCount === 0;
-				let unseenStart = binding.messageCount;
-				const expected = context.messages[unseenStart];
-				if (
-					!fresh &&
-					expected?.role === "assistant" &&
-					binding.expectedAssistantFingerprint === messageFingerprint(expected)
-				) {
-					unseenStart += 1;
+					const fresh = binding.messageCount === 0;
+					let unseenStart = binding.messageCount;
+					const expected = context.messages[unseenStart];
+					if (
+						!fresh &&
+						expected?.role === "assistant" &&
+						binding.expectedAssistantFingerprint === messageFingerprint(expected)
+					) {
+						unseenStart += 1;
+					}
+					parts = adaptPromptToCapabilities(
+						buildPromptParts(context, fresh, unseenStart, replayFrom, this.reconstructionChars),
+						binding.initialize,
+					);
+					await this.modeChanges;
+					this.assertSessionEpoch(key, epoch, sessionEpoch);
+					if (binding.mode !== this.permissionMode || this.confirmedMode(binding) !== this.permissionMode) {
+						await this.invalidateBinding(binding);
+						throw new AntigravityAcpError("protocol", "Permission mode changed before prompting; retry the turn");
+					}
+					if (!isConnectionDead(binding.connection) && !binding.abortRequested) {
+						binding.instructionsFingerprint = instructionFingerprint(context);
+						binding.needsReconstruction = false;
+						binding.pendingContextCount = context.messages.length;
+						binding.pendingContextFingerprint = messagesFingerprint(context.messages);
+						binding.contextUsed = undefined;
+						binding.inferences = 0;
+						binding.turnCompletion = new Promise<void>((resolve) => {
+							completeTurn = resolve;
+						});
+						this.touchBinding(binding);
+						if (options.signal) {
+							const promptBinding = binding;
+							onTurnAbort = () => abortTurn(promptBinding);
+							options.signal.addEventListener("abort", onTurnAbort, { once: true });
+							if (options.signal.aborted) onTurnAbort();
+						}
+						response = await binding.connection.prompt(
+							{ sessionId: binding.session.sessionId, prompt: parts.prompt },
+							options.signal,
+						);
+						if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
+						onTurnAbort = undefined;
+						break;
+					}
+					await this.dropBinding(key, binding, isProcessGone(binding.connection));
+					if (attempt++ > 0) {
+						throw new AntigravityAcpError("process_exit", "Antigravity ACP connection closed before prompting");
+					}
+					this.assertSessionEpoch(key, epoch, sessionEpoch);
 				}
-				const parts = adaptPromptToCapabilities(
-					buildPromptParts(context, fresh, unseenStart, replayFrom, this.reconstructionChars),
-					binding.initialize,
-				);
-				await this.modeChanges;
-				this.assertSessionEpoch(key, epoch, sessionEpoch);
-				if (binding.mode !== this.permissionMode || this.confirmedMode(binding) !== this.permissionMode) {
-					await this.invalidateBinding(binding);
-					throw new AntigravityAcpError("protocol", "Permission mode changed before prompting; retry the turn");
-				}
-				if (isConnectionDead(binding.connection)) {
-					await this.dropBinding(key, binding, false);
-					throw new AntigravityAcpError("process_exit", "Antigravity ACP connection closed before prompting");
-				}
-				binding.instructionsFingerprint = instructionFingerprint(context);
-				binding.needsReconstruction = false;
-				binding.pendingContextCount = context.messages.length;
-				binding.pendingContextFingerprint = messagesFingerprint(context.messages);
-				binding.contextUsed = undefined;
-				binding.inferences = 0;
-				binding.turnCompletion = new Promise<void>((resolve) => {
-					completeTurn = resolve;
-				});
-				this.touchBinding(binding);
-				if (options.signal) {
-					const promptBinding = binding;
-					onTurnAbort = () => abortTurn(promptBinding);
-					options.signal.addEventListener("abort", onTurnAbort, { once: true });
-					if (options.signal.aborted) onTurnAbort();
-				}
-				const response = await binding.connection.prompt(
-					{ sessionId: binding.session.sessionId, prompt: parts.prompt },
-					options.signal,
-				);
-				if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
 				const activeWriter = binding.writer ?? writer;
 				if (binding.abortRequested) throw abortError();
 				const usage = usageFromPrompt(response, model);
@@ -840,8 +855,15 @@ export class AntigravityRuntime {
 					this.commitProgress(binding, (binding.writer ?? writer).message);
 				}
 				if (isAbort(error) || binding.abortRequested) abortTurn(binding);
-				// Evict closing connections before failing the stream can wake a retry.
-				if (isConnectionDead(binding.connection)) await this.dropBinding(key, binding);
+				// Evict closing connections before failing the stream can wake a retry. A process that
+				// died on its own also invalidates the saved ACP session: leaving that id behind is what
+				// made every later turn fail against the same dead session. The exit can arrive as the
+				// error before the process reports itself dead, so the error code counts too.
+				const selfExit = isProcessGone(binding.connection) ||
+					(error instanceof AntigravityAcpError && error.code === "process_exit");
+				if (selfExit || isConnectionDead(binding.connection)) {
+					await this.dropBinding(key, binding, selfExit);
+				}
 				binding.writer?.fail(error, isAbort(error));
 				throw error;
 			} finally {
@@ -1071,6 +1093,9 @@ export class AntigravityRuntime {
 				this.syncIdleCleanupTimer();
 				void bridge?.close().catch(() => undefined);
 				if (this.bindings.get(key) === entryPromise) this.bindings.delete(key);
+				// A process that exited on its own leaves an ACP session that cannot be resumed; one we
+				// closed (timeout, eviction, shutdown) can still be restored by Pi's retry.
+				if (!connection.closeRequested && createdBinding.piSessionId) this.sessionStore?.remove(createdBinding.piSessionId);
 			}).catch(() => undefined);
 			return createdBinding;
 		} catch (error) {
@@ -1225,8 +1250,11 @@ export class AntigravityRuntime {
 		this.syncIdleCleanupTimer();
 		const entryPromise = this.bindingPromises.get(binding);
 		const current = this.bindings.get(key);
+		// Removing the saved session must not depend on this binding still being the map entry: a
+		// process that already exited deletes itself from the map first, and its recorded ACP session
+		// is exactly the one that must never be resumed again.
+		if (removeSaved && binding.piSessionId) this.sessionStore?.remove(binding.piSessionId);
 		if (current && (entryPromise ? entryPromise === current : (await current.catch(() => undefined)) === binding && this.bindings.get(key) === current)) {
-			if (removeSaved && binding.piSessionId) this.sessionStore?.remove(binding.piSessionId);
 			this.bindings.delete(key);
 		}
 		cancelPermission(binding);
@@ -1559,6 +1587,15 @@ async function raceAuthentication<T>(
 		step.then((value) => ({ authenticated: false as const, value })),
 		authentication.then(() => ({ authenticated: true as const })),
 	]);
+}
+
+/**
+ * A process that died on its own, as opposed to a connection this runtime closed (prompt timeout,
+ * cancellation, eviction). Only the former makes the saved ACP session id untrustworthy: after our
+ * own close, Pi's retry restores that session and continues, which is the documented recovery path.
+ */
+function isProcessGone(connection: AntigravityAcpConnection): boolean {
+	return !connection.closeRequested && connection.closed;
 }
 
 function isConnectionDead(connection: AntigravityAcpConnection): boolean {

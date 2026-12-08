@@ -50,6 +50,71 @@ describe("prompt-cache warming replays", () => {
 	});
 });
 
+describe("a session whose Antigravity process died", () => {
+	function setup(directory: string, env: Record<string, string>) {
+		let connections = 0;
+		const store = new AcpSessionStore(path.join(directory, "sessions.json"));
+		const runtime = new AntigravityRuntime((options) => {
+			connections += 1;
+			return new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent],
+				env: { ...options.env, FAKE_AGENT_CONVERSATIONS: "uuid", ...env } });
+		}, "yolo", store);
+		return { runtime, store, connections: () => connections };
+	}
+	const turn = (runtime: AntigravityRuntime, messages: Context["messages"], sessionId: string) =>
+		runtime.stream(model, { messages }, { sessionId, apiKey: "test-key" }).stream.result();
+
+	it("forgets the dead session so the next turn starts a new one", async () => {
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "acp-crash-once-"));
+		const marker = path.join(directory, "crashed");
+		const { runtime, store, connections } = setup(directory, { FAKE_AGENT_CRASH_ON_FIRST_PROMPT: marker });
+		try {
+			const first = await turn(runtime, [{ role: "user", content: "hello", timestamp: 1 }], "crash-once");
+			expect(first.stopReason).toBe("error");
+			expect(first.errorMessage).toContain("connection closed");
+			// The session that died is not left behind for the next turn to resume: the exit
+			// handler forgets it as soon as the child's exit is observed.
+			await new Promise((resolve) => setTimeout(resolve, 150));
+			expect(store.get("crash-once")).toBeUndefined();
+
+			const second = await turn(runtime, [
+				{ role: "user", content: "hello", timestamp: 1 },
+				{ role: "user", content: "again", timestamp: 2 },
+			], "crash-once");
+			expect(second.stopReason).toBe("stop");
+			expect(connections()).toBe(2);
+			expect(store.get("crash-once")?.acpSessionId).toBeDefined();
+			expect(store.get("crash-once")?.acpSessionId).not.toBe("fake-session");
+		} finally {
+			await runtime.close();
+			fs.rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("serves the next turn from a new session when the process died between turns", async () => {
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "acp-exit-after-answer-"));
+		const { runtime, store, connections } = setup(directory, { FAKE_AGENT_EXIT_AFTER_PROMPT: "1" });
+		try {
+			const first = await turn(runtime, [{ role: "user", content: "hello", timestamp: 1 }], "exit-between");
+			expect(first.stopReason).toBe("stop");
+			await new Promise((resolve) => setTimeout(resolve, 120));
+
+			const second = await turn(runtime, [
+				{ role: "user", content: "hello", timestamp: 1 },
+				first,
+				{ role: "user", content: "again", timestamp: 2 },
+			], "exit-between");
+			expect(second.stopReason).toBe("stop");
+			expect(connections()).toBe(2);
+			expect(store.get("exit-between")?.acpSessionId).toBeDefined();
+			expect(store.get("exit-between")?.acpSessionId).not.toBe("fake-session");
+		} finally {
+			await runtime.close();
+			fs.rmSync(directory, { recursive: true, force: true });
+		}
+	});
+});
+
 describe("AntigravityRuntime", () => {
 	it("discovers and runs models on a config-options-only ACP server", async () => {
 		const runtime = new AntigravityRuntime(
