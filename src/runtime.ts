@@ -731,6 +731,7 @@ export class AntigravityRuntime {
 				// reason to fail the next turn: the saved ACP session id is dropped and the turn starts a
 				// new Antigravity session, once. Reusing the dead id is what made this failure stick.
 				let attempt = 0;
+				let rebuild = false;
 				let parts!: PromptParts;
 				let response!: PromptResponse;
 				for (;;) {
@@ -772,8 +773,8 @@ export class AntigravityRuntime {
 						}
 					}
 
-					const fresh = binding.messageCount === 0;
-					let unseenStart = binding.messageCount;
+					const fresh = binding.messageCount === 0 || rebuild;
+					let unseenStart = fresh ? 0 : binding.messageCount;
 					const expected = context.messages[unseenStart];
 					if (
 						!fresh &&
@@ -782,10 +783,19 @@ export class AntigravityRuntime {
 					) {
 						unseenStart += 1;
 					}
-					parts = adaptPromptToCapabilities(
-						buildPromptParts(context, fresh, unseenStart, replayFrom, this.reconstructionChars),
-						binding.initialize,
-					);
+					try {
+						parts = adaptPromptToCapabilities(
+							buildPromptParts(context, fresh, unseenStart, replayFrom, this.reconstructionChars),
+							binding.initialize,
+						);
+					} catch (error) {
+						// A warm boundary the provider cannot reconcile with Pi's own message list is a state
+						// problem, not a user error: rebuild the session once instead of failing the turn.
+						if (rebuild || !(error instanceof AntigravityAcpError) || error.code !== "invalid_input") throw error;
+						rebuild = true;
+						await this.dropBinding(key, binding, true, "the warm boundary no longer matched Pi's history");
+						continue;
+					}
 					await this.modeChanges;
 					this.assertSessionEpoch(key, epoch, sessionEpoch);
 					if (binding.mode !== this.permissionMode || this.confirmedMode(binding) !== this.permissionMode) {

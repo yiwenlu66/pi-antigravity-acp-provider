@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { describe, expect, it, vi } from "vitest";
+import { credentialIdentity } from "../src/auth.js";
 
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
 import { AcpSessionStore } from "../src/acp/session-store.js";
@@ -125,6 +126,35 @@ describe("a session whose Antigravity process died", () => {
 			expect(connections()).toBe(2);
 			expect(store.get("exit-between")?.acpSessionId).toBeDefined();
 			expect(store.get("exit-between")?.acpSessionId).not.toBe("fake-session");
+		} finally {
+			await runtime.close();
+			fs.rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("force-rebuilds a session whose saved record no longer matches Pi's history", async () => {
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "acp-stale-record-"));
+		const { runtime, store } = setup(directory, {});
+		try {
+			// What a compacted session left behind: an ACP record claiming far more historical
+			// messages than Pi now holds. It must be discarded, not restored into the rebuild.
+			store.save({
+				piSessionId: "stale-record",
+				acpSessionId: "fake-session",
+				acpModelId: "gemini-test",
+				credentialId: credentialIdentity("test-key"),
+				cwd: process.cwd(),
+				messageCount: 1954,
+				historyFingerprint: "0".repeat(64),
+				lastActive: Date.now(),
+			});
+			const result = await turn(runtime, [
+				{ role: "user", content: "summary of the session so far", timestamp: 1 },
+				{ role: "user", content: "carry on", timestamp: 2 },
+			], "stale-record");
+			expect(result.errorMessage).toBeUndefined();
+			expect(result.stopReason).toBe("stop");
+			expect(store.get("stale-record")?.messageCount).toBeLessThan(1954);
 		} finally {
 			await runtime.close();
 			fs.rmSync(directory, { recursive: true, force: true });
