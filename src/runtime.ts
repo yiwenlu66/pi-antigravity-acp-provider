@@ -888,17 +888,9 @@ export class AntigravityRuntime {
 				if ((binding.permission || binding.pendingTools.size > 0) && (binding.writer ?? writer).finished) {
 					this.commitProgress(binding, (binding.writer ?? writer).message);
 				}
-				// The ACP SDK reports any transport closure as a bare "ACP connection closed" Error. Say
-				// which closure it was, so a stuck session explains itself instead of looking mysterious.
 				// Never let the SDK's bare "ACP connection closed" reach the user: name the closure from
 				// what this runtime knows — the reason it closed the connection, or how the child died.
-				const bare = error instanceof Error && error.message === "ACP connection closed";
-				const cause = bare
-					? binding.closeReason ?? await binding.connection.describeExit() ?? (binding.connection.closeRequested ? "this runtime closed it" : "the transport closed without an exit")
-					: undefined;
-				const failure = bare
-					? new AntigravityAcpError("process_exit", `Antigravity ACP connection closed (${cause})`)
-					: error;
+				const failure = await nameClosure(error, binding.connection, binding.closeReason) ?? error;
 				if (isAbort(failure) || binding.abortRequested) abortTurn(binding);
 				// Evict closing connections before failing the stream can wake a retry. A process that
 				// died on its own also invalidates the saved ACP session: leaving that id behind is what
@@ -1177,8 +1169,20 @@ export class AntigravityRuntime {
 			}).catch(() => undefined);
 			return createdBinding;
 		} catch (error) {
+			// A failure while the ACP session is being built is the one failure class the turn path's
+			// naming never reaches: Pi records whatever this throws as the assistant message, and the
+			// child's exit lives only in this object. A session that could not even be created used to
+			// report the SDK's bare message on every wake with nothing written anywhere — name the
+			// closure and record it before closing, so the next occurrence explains itself.
+			const failure = await nameClosure(error, connection) ?? error;
+			recordClose("session creation failed", {
+				key,
+				error: (failure instanceof Error ? failure.message : String(failure)).slice(0, 300),
+				closed: connection.closed,
+				alive: connection.process.alive,
+			});
 			await Promise.allSettled([connection.close(), bridge?.close() ?? Promise.resolve()]);
-			throw error;
+			throw failure;
 		}
 	}
 
@@ -1699,6 +1703,23 @@ function isProcessGone(connection: AntigravityAcpConnection): boolean {
 
 function isConnectionDead(connection: AntigravityAcpConnection): boolean {
 	return connection.closed === true || !connection.process.alive;
+}
+
+/**
+ * The ACP SDK reports every transport closure as a bare "ACP connection closed" Error, which says
+ * nothing about which closure it was. Name it from what this runtime knows — the reason it closed
+ * the connection itself, or how the child died (exit code, signal, last stderr lines) — so a stuck
+ * session explains itself instead of looking mysterious. Undefined for every other error.
+ */
+async function nameClosure(
+	error: unknown,
+	connection: AntigravityAcpConnection,
+	closeReason?: string,
+): Promise<AntigravityAcpError | undefined> {
+	if (!(error instanceof Error) || error.message !== "ACP connection closed") return undefined;
+	const cause = closeReason ?? await connection.describeExit()
+		?? (connection.closeRequested ? "this runtime closed it" : "the transport closed without an exit");
+	return new AntigravityAcpError("process_exit", `Antigravity ACP connection closed (${cause})`);
 }
 
 function isAbort(error: unknown): boolean {
