@@ -130,6 +130,46 @@ describe("a session whose Antigravity process died", () => {
 			fs.rmSync(directory, { recursive: true, force: true });
 		}
 	});
+
+	it("rebuilds instead of failing when Pi compacts its history under a warm session", async () => {
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "acp-compaction-warm-"));
+		const { runtime, store, connections } = setup(directory, {});
+		try {
+			const first = await turn(runtime, [
+				{ role: "user", content: "hello", timestamp: 1 },
+			], "compacted");
+			expect(first.stopReason).toBe("stop");
+			const second = await turn(runtime, [
+				{ role: "user", content: "hello", timestamp: 1 },
+				first,
+				{ role: "user", content: "again", timestamp: 2 },
+			], "compacted");
+			await turn(runtime, [
+				{ role: "user", content: "hello", timestamp: 1 },
+				first,
+				{ role: "user", content: "again", timestamp: 2 },
+				second,
+				{ role: "user", content: "and again", timestamp: 3 },
+			], "compacted");
+			expect(store.get("compacted")?.messageCount).toBe(5);
+
+			// Pi compaction replaces the history with a summary plus the retained tail, so the warm
+			// boundary (5) now points past the end of Pi's own message list (2).
+			const compacted = await turn(runtime, [
+				{ role: "user", content: "summary of everything so far", timestamp: 10 },
+				{ role: "user", content: "carry on", timestamp: 11 },
+			], "compacted");
+			expect(compacted.errorMessage).toBeUndefined();
+			expect(compacted.stopReason).toBe("stop");
+			// The record describing the pre-compaction history is gone and the turn ran on a rebuilt
+			// session, instead of throwing an out-of-range unseen boundary at the user.
+			expect(store.get("compacted")?.messageCount).toBe(2);
+			expect(connections()).toBe(2);
+		} finally {
+			await runtime.close();
+			fs.rmSync(directory, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("AntigravityRuntime", () => {

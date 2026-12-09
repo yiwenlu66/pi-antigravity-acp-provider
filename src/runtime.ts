@@ -738,16 +738,24 @@ export class AntigravityRuntime {
 					this.assertSessionEpoch(key, epoch, sessionEpoch);
 					// A queued caller may hold an obsolete binding after shutdown/mode changes.
 					binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
+					// Pi rewrites its history on compaction and on branch edits. A warm binding whose
+					// recorded prefix no longer matches cannot be continued, and its saved ACP session
+					// must go with it: restoring that record is what made the rebuilt session fail again
+					// with an out-of-range unseen boundary.
+					const historyRewrite = context.messages.length < binding.messageCount ||
+						messagesFingerprint(context.messages.slice(0, binding.messageCount)) !==
+							binding.historyFingerprint;
 					if (
 						binding.needsReconstruction || binding.mode !== this.permissionMode ||
 						this.confirmedMode(binding) !== this.permissionMode ||
 						binding.toolFingerprint !== piToolFingerprint(tools) ||
-						context.messages.length < binding.messageCount ||
-						messagesFingerprint(context.messages.slice(0, binding.messageCount)) !==
-							binding.historyFingerprint ||
+						historyRewrite ||
 						isConnectionDead(binding.connection)
 					) {
-						await this.dropBinding(key, binding, binding.connection.closed);
+						await this.dropBinding(
+							key, binding, historyRewrite || binding.connection.closed,
+							historyRewrite ? "Pi rewrote its history (compaction or branch edit) under the warm session" : undefined,
+						);
 						this.assertSessionEpoch(key, epoch, sessionEpoch);
 						binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
 					}

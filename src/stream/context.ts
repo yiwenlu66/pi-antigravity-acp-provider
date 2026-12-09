@@ -89,7 +89,8 @@ export function buildPromptParts(
 	const hasTrailingResults = context.messages.slice(latestIndex + 1).some((message) => message.role !== "system");
 	if (!fresh && ((hasTrailingResults && unseenStart === undefined) ||
 		(unseenStart !== undefined && (!Number.isSafeInteger(unseenStart) || unseenStart < 0 || unseenStart > context.messages.length)))) {
-		throw new AntigravityAcpError("invalid_input", "Warm Pi context has an invalid unseen boundary");
+		throw new AntigravityAcpError("invalid_input",
+			`Warm Pi context has an invalid unseen boundary (boundary ${String(unseenStart)}, ${context.messages.length} messages)`);
 	}
 	const historyEnd = hasTrailingResults ? context.messages.length : latestIndex;
 	const historyStart = fresh ? 0 : unseenStart ?? historyEnd;
