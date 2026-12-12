@@ -39,7 +39,7 @@ import {
 	type AntigravityConnectionFactory,
 	type PermissionToolResult,
 } from "../src/runtime.js";
-import { acquireSharedRuntime, releaseSharedRuntime } from "../src/shared-runtime.js";
+import { acquireSharedRuntime, releaseSharedRuntime, sharedRuntimeIdentity } from "../src/shared-runtime.js";
 import { runSetupWizard } from "../src/wizard.js";
 import { completeAntigravityArguments } from "./command-completions.js";
 import { QUESTION_HISTORY_LIMIT } from "../src/acp/elicitation.js";
@@ -271,7 +271,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 			const update = await checkAntigravityAcpUpdate().catch(() => undefined);
 			ctx.ui.notify(
 				[
-					`Antigravity ACP provider ${PACKAGE_VERSION}`,
+					`Antigravity ACP provider ${PACKAGE_VERSION} (module reload ${sharedRuntimeIdentity().reloadId.slice(0, 8)})`,
 					`Runtime: installed=${setup.installedVersion ?? "external/unknown"} approved=${update?.approvedVersion ?? setup.approvedVersion} registry=${update?.latestVersion ?? "unavailable"} updates=${setup.updateMode}; ACP SDK ${ACP_SDK_VERSION}, protocol ${ACP_PROTOCOL_VERSION}`,
 					`Antigravity server: ${entry}`,
 					`Authentication: ${auth.status}${auth.authType ? ` (${auth.authType})` : ""}`,
@@ -318,6 +318,14 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 		} catch {
 			// Update checks are advisory and must not interrupt Pi startup.
 		}
+	});
+
+	pi.on("session_compact", async (_event, ctx) => {
+		await runtime.invalidateSession(ctx.sessionManager.getSessionId(), "Pi compacted the session");
+	});
+
+	pi.on("session_tree", async (_event, ctx) => {
+		await runtime.invalidateSession(ctx.sessionManager.getSessionId(), "Pi switched branches in the session tree");
 	});
 
 	pi.on("session_shutdown", async (event, ctx) => {

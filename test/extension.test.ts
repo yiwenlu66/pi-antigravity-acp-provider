@@ -81,6 +81,60 @@ function stream(messages: Context["messages"], sessionId: string, provider = reg
 
 // Synthetic ACP processes only: no Google account or real agent actions.
 describe("extension entry point", () => {
+	it("builds a fresh runtime after a reload instead of keeping the reloaded-away one", async () => {
+		const first = await load("reload-one");
+		const before = registry.get("antigravity-acp");
+		await first.pi.emit("session_shutdown", { reason: "reload" }, first.ctx);
+		loaded = loaded.filter((entry) => entry !== first);
+		await load("reload-two");
+		const after = registry.get("antigravity-acp");
+		expect(after).toBeDefined();
+		expect(after).not.toBe(before);
+	});
+
+	it("replaces a legacy pre-reloadId runtime slot left behind by an older build on reload", async () => {
+		const { PACKAGE_VERSION } = await import("../src/constants.js");
+		const key = Symbol.for("pi-antigravity-acp:runtime");
+		const close = vi.fn(async () => undefined);
+		const staleProvider = { id: "antigravity-acp" };
+		// Exact shape left in globalThis when an older build handled session_shutdown(reason: "reload")
+		// without setting retired or reloadId.
+		(globalThis as unknown as Record<symbol, unknown>)[key] = {
+			runtime: { close },
+			provider: staleProvider,
+			refs: 0,
+			version: PACKAGE_VERSION,
+		};
+		await load("upgraded");
+		expect(close).toHaveBeenCalledTimes(1);
+		expect(registry.get("antigravity-acp")).toBeDefined();
+		expect(registry.get("antigravity-acp")).not.toBe(staleProvider);
+		const reply = await stream([user("hello after upgrade")], "upgraded");
+		expect(reply.stopReason).toBe("stop");
+	});
+
+	it("invalidates the warm binding on session_compact and session_tree", async () => {
+		const { pi, ctx } = await load("compact-hook");
+
+		const first = await stream([user("before compact")], "compact-hook");
+		expect(first.stopReason).toBe("stop");
+		const firstConn = connections[0]!;
+		expect(firstConn.process.alive).toBe(true);
+
+		await pi.emit("session_compact", {}, ctx);
+		await firstConn.process.exited;
+		expect(firstConn.process.alive).toBe(false);
+
+		const second = await stream([user("after compact", 2)], "compact-hook");
+		expect(second.stopReason).toBe("stop");
+		expect(connections).toHaveLength(2);
+		expect(connections[1]!.process.alive).toBe(true);
+
+		await pi.emit("session_tree", {}, ctx);
+		await connections[1]!.process.exited;
+		expect(connections[1]!.process.alive).toBe(false);
+	});
+
 	it("registers the provider, permission tool, and commands", async () => {
 		const { pi } = await load("parent");
 		expect(registry.get("antigravity-acp")).toBe(pi.providers[0]);

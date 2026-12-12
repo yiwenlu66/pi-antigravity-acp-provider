@@ -134,10 +134,11 @@ describe("a session whose Antigravity process died", () => {
 
 	it("force-rebuilds a session whose saved record no longer matches Pi's history", async () => {
 		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "acp-stale-record-"));
-		const { runtime, store } = setup(directory, {});
+		const { runtime, store, connections } = setup(directory, {});
 		try {
 			// What a compacted session left behind: an ACP record claiming far more historical
-			// messages than Pi now holds. It must be discarded, not restored into the rebuild.
+			// messages than Pi now holds. It must be discarded before attempting resume, so the
+			// rebuild succeeds on the very first ACP connection.
 			store.save({
 				piSessionId: "stale-record",
 				acpSessionId: "fake-session",
@@ -155,6 +156,29 @@ describe("a session whose Antigravity process died", () => {
 			expect(result.errorMessage).toBeUndefined();
 			expect(result.stopReason).toBe("stop");
 			expect(store.get("stale-record")?.messageCount).toBeLessThan(1954);
+			expect(connections()).toBe(1);
+		} finally {
+			await runtime.close();
+			fs.rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("removes a saved session record on invalidateSession even after the binding was idle-evicted", async () => {
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "acp-invalidate-idle-"));
+		const { runtime, store } = setup(directory, {});
+		try {
+			store.save({
+				piSessionId: "idle-compacted",
+				acpSessionId: "stale-acp-session",
+				acpModelId: "gemini-test",
+				credentialId: credentialIdentity("test-key"),
+				cwd: process.cwd(),
+				messageCount: 4305,
+				historyFingerprint: "0".repeat(64),
+				lastActive: Date.now(),
+			});
+			await runtime.invalidateSession("idle-compacted", "Pi compacted the session");
+			expect(store.get("idle-compacted")).toBeUndefined();
 		} finally {
 			await runtime.close();
 			fs.rmSync(directory, { recursive: true, force: true });

@@ -566,9 +566,19 @@ export class AntigravityRuntime {
 
 	/** Closes one Pi session's binding but keeps its saved record so a later turn can resume it. */
 	async closeSession(piSessionId: string): Promise<void> {
+		await this.teardownSession(piSessionId, false, "the Pi session shut down and took its ACP binding with it");
+	}
+
+	/** Drops a Pi session's warm binding and removes its saved ACP record (e.g. after compaction or tree navigation). */
+	async invalidateSession(piSessionId: string, reason = "Pi rewrote the session history"): Promise<void> {
+		await this.teardownSession(piSessionId, true, reason);
+	}
+
+	private async teardownSession(piSessionId: string, removeSaved: boolean, reason: string): Promise<void> {
 		const key = `sid:${piSessionId}`;
 		this.bumpSessionEpoch(key);
 		this.queues.delete(key);
+		if (removeSaved) this.sessionStore?.remove(piSessionId);
 		const binding = await this.bindings.get(key)?.catch(() => undefined);
 		if (!binding) return;
 		const completion = binding.turnCompletion;
@@ -582,7 +592,7 @@ export class AntigravityRuntime {
 			})]);
 			clearTimeout(timer);
 		}
-		await this.dropBinding(key, binding, false, "the Pi session shut down and took its ACP binding with it");
+		await this.dropBinding(key, binding, removeSaved, reason);
 	}
 
 	private async closeBindings(): Promise<void> {
@@ -629,7 +639,7 @@ export class AntigravityRuntime {
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
 			const tools = context.tools ?? [];
 			const acpModelId = resolveAcpModelId(model, options.reasoning);
-			let binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
+			let binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, context.messages, options.signal);
 			await this.modeChanges;
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
 			// Check before continuation early returns as well as before fresh prompts.
@@ -637,11 +647,11 @@ export class AntigravityRuntime {
 				binding.toolFingerprint !== piToolFingerprint(tools)) {
 				await this.invalidateBinding(binding);
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
-				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
+				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, context.messages, options.signal);
 			} else if (isConnectionDead(binding.connection)) {
 				await this.dropBinding(key, binding, binding.connection.closed);
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
-				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
+				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, context.messages, options.signal);
 			}
 
 			// Permission and Pi tool results resume the still-running ACP prompt rather than
@@ -672,7 +682,7 @@ export class AntigravityRuntime {
 					cancelPiTools(binding, "Pi continued without returning every requested tool result");
 					await this.dropBinding(key, binding);
 					this.assertSessionEpoch(key, epoch, sessionEpoch);
-					binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
+					binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, context.messages, options.signal);
 				} else {
 					binding.writer = writer;
 					if (binding.pendingContextUsed !== undefined) {
@@ -738,7 +748,7 @@ export class AntigravityRuntime {
 					await this.modeChanges;
 					this.assertSessionEpoch(key, epoch, sessionEpoch);
 					// A queued caller may hold an obsolete binding after shutdown/mode changes.
-					binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
+					binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, context.messages, options.signal);
 					// Pi rewrites its history on compaction and on branch edits. A warm binding whose
 					// recorded prefix no longer matches cannot be continued, and its saved ACP session
 					// must go with it: restoring that record is what made the rebuilt session fail again
@@ -758,7 +768,7 @@ export class AntigravityRuntime {
 							historyRewrite ? "Pi rewrote its history (compaction or branch edit) under the warm session" : undefined,
 						);
 						this.assertSessionEpoch(key, epoch, sessionEpoch);
-						binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
+						binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, context.messages, options.signal);
 					}
 					binding.writer = writer;
 					if (binding.modelId !== acpModelId) {
@@ -791,7 +801,7 @@ export class AntigravityRuntime {
 					} catch (error) {
 						// A warm boundary the provider cannot reconcile with Pi's own message list is a state
 						// problem, not a user error: rebuild the session once instead of failing the turn.
-						if (rebuild || !(error instanceof AntigravityAcpError) || error.code !== "invalid_input") throw error;
+						if (fresh || rebuild || !(error instanceof AntigravityAcpError) || error.code !== "invalid_input") throw error;
 						rebuild = true;
 						await this.dropBinding(key, binding, true, "the warm boundary no longer matched Pi's history");
 						continue;
@@ -1000,6 +1010,7 @@ export class AntigravityRuntime {
 		apiKey: string | undefined,
 		writer: PiEventWriter,
 		tools: Context["tools"],
+		messages: Context["messages"],
 		signal?: AbortSignal,
 	): Promise<Binding> {
 		const credentialId = credentialIdentity(apiKey);
@@ -1022,7 +1033,7 @@ export class AntigravityRuntime {
 		created = (async () => {
 			await this.evictForCapacity();
 			this.assertActive();
-			return this.createBinding(key, model, acpModelId, apiKey, credentialId, writer, tools ?? [], created, signal);
+			return this.createBinding(key, model, acpModelId, apiKey, credentialId, writer, tools ?? [], messages, created, signal);
 		})().catch((error) => {
 			if (this.bindings.get(key) === created) this.bindings.delete(key);
 			throw error;
@@ -1039,6 +1050,7 @@ export class AntigravityRuntime {
 		credentialId: string,
 		writer: PiEventWriter,
 		tools: NonNullable<Context["tools"]>,
+		messages: Context["messages"],
 		entryPromise: Promise<Binding>,
 		signal?: AbortSignal,
 	): Promise<Binding> {
@@ -1074,9 +1086,20 @@ export class AntigravityRuntime {
 			const mcpServers = mcpServer ? [mcpServer] : [];
 			const piSessionId = key.startsWith("sid:") ? key.slice(4) : undefined;
 			const saved = piSessionId ? this.sessionStore?.get(piSessionId) : undefined;
+			const savedMatchesHistory = Boolean(
+				saved &&
+				saved.messageCount <= messages.length &&
+				messagesFingerprint(messages.slice(0, saved.messageCount)) === saved.historyFingerprint,
+			);
+			if (saved && !savedMatchesHistory) {
+				// Idle compaction or branch editing rewrote Pi's history while no live binding was held.
+				// Discard the pre-compaction record before calling resumeSession/loadSession so the turn
+				// starts a clean ACP session on the first spawn instead of resuming, failing, and respawning.
+				this.sessionStore?.remove(saved.piSessionId);
+			}
 			let session: AcpNewSessionResponse | undefined;
 			let restored = false;
-			if (saved?.cwd === cwd && saved.credentialId === credentialId) {
+			if (saved && savedMatchesHistory && saved.cwd === cwd && saved.credentialId === credentialId) {
 				if (initialize.agentCapabilities?.sessionCapabilities?.resume) {
 					try {
 						const resumed = await connection.resumeSession(saved.acpSessionId, cwd, mcpServers, signal);
