@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import { resolveAntigravityAcpLaunch } from "./antigravity.js";
 import { redact } from "./errors.js";
+import { applyHarnessCompactionEnvironment } from "./harness-compaction.js";
 import { applyAcpProxyEnvironment } from "./proxy.js";
 import { applyCredentialStorageEnvironment, type CredentialStorageOptions } from "./credential-storage.js";
 const STDERR_LIMIT = 16 * 1024;
@@ -135,14 +136,18 @@ export class AntigravityProcess {
 	constructor(options: AntigravityProcessOptions) {
 		let command: string;
 		let args: string[];
+		let agentCommand: string | undefined;
+		let nodeBinary: string | undefined;
 		if (options.command) {
 			command = options.command;
 			args = options.args ?? [];
+			agentCommand = options.command;
 		} else {
-			const nodeBinary = resolveNodeBinary(options.env?.NODE, options.env ?? process.env);
+			nodeBinary = resolveNodeBinary(options.env?.NODE, options.env ?? process.env);
 			const launch = options.entryPath
 				? { command: nodeBinary, args: [options.entryPath, ...(options.args ?? [])] }
 				: resolveAntigravityAcpLaunch();
+			agentCommand = options.entryPath ? undefined : launch.command;
 			command = nodeBinary;
 			args = [resolveSupervisorEntry(), "--command", launch.command, ...launch.args];
 		}
@@ -151,9 +156,13 @@ export class AntigravityProcess {
 			resolveExit = resolve;
 		});
 
-		const env = applyCredentialStorageEnvironment(
-			applyDefaultTlsEnvironment(applyAcpProxyEnvironment(options.env ?? process.env)),
-			options.credentialStorage ?? {},
+		const env = applyHarnessCompactionEnvironment(
+			applyCredentialStorageEnvironment(
+				applyDefaultTlsEnvironment(applyAcpProxyEnvironment(options.env ?? process.env)),
+				options.credentialStorage ?? {},
+			),
+			agentCommand,
+			{ nodeBinary },
 		);
 		const child = spawn(command, args, {
 			cwd: path.resolve(options.cwd),

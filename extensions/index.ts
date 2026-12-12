@@ -7,6 +7,10 @@ import { Type } from "typebox";
 
 import { describeCredentialStorage, providerAcpEnvironment } from "../src/acp/credential-storage.js";
 import { errorMessage } from "../src/acp/errors.js";
+import {
+	HARNESS_COMPACTION_THRESHOLD_ENV,
+	parseHarnessCompactionThreshold,
+} from "../src/acp/harness-compaction.js";
 import { resolveAntigravityAcpEntry } from "../src/acp/process.js";
 import {
 	checkAntigravityAcpUpdate,
@@ -269,11 +273,13 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 			const auth = runtime.inspectLocalAuth();
 			const setup = inspectRuntimeSetup();
 			const update = await checkAntigravityAcpUpdate().catch(() => undefined);
+			const compactionThreshold = parseHarnessCompactionThreshold(process.env[HARNESS_COMPACTION_THRESHOLD_ENV]);
 			ctx.ui.notify(
 				[
 					`Antigravity ACP provider ${PACKAGE_VERSION} (module reload ${sharedRuntimeIdentity().reloadId.slice(0, 8)})`,
 					`Runtime: installed=${setup.installedVersion ?? "external/unknown"} approved=${update?.approvedVersion ?? setup.approvedVersion} registry=${update?.latestVersion ?? "unavailable"} updates=${setup.updateMode}; ACP SDK ${ACP_SDK_VERSION}, protocol ${ACP_PROTOCOL_VERSION}`,
 					`Antigravity server: ${entry}`,
+					`Harness compaction threshold: ${process.env.ANTIGRAVITY_HARNESS_PATH?.trim() ? "custom ANTIGRAVITY_HARNESS_PATH" : compactionThreshold ? `${compactionThreshold.toLocaleString("en-US")} tokens` : "harness default (override disabled)"}`,
 					`Authentication: ${auth.status}${auth.authType ? ` (${auth.authType})` : ""}`,
 					`Credential storage (preflight): ${describeCredentialStorage({ env: providerAcpEnvironment() })}`,
 					`Requested permission mode: ${permissionModeLabel(snapshot.permissionMode)}`,
