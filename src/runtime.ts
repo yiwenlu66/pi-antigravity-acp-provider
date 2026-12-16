@@ -116,7 +116,7 @@ interface Binding {
 	omittedTools: ToolOmission[];
 	turnCompletion: Promise<void> | undefined;
 	turnResponseReceived: boolean;
-	steerActivityWaiter?: (() => void) | undefined;
+	steerReceiptWaiter?: ((id: string, status: string) => void) | undefined;
 	abortRequested: boolean;
 	/** Why this runtime closed the connection, when it did so itself. */
 	closeReason?: string | undefined;
@@ -985,17 +985,28 @@ export class AntigravityRuntime {
 			pending, message: findToolResult(resultContext, pending.invocation.id, pending.invocation.name),
 		}));
 		const resultIds = new Set([...results.map(({ pending }) => pending.invocation.id), ...(permission ? [permission.id] : [])]);
-		// A single session update cannot confirm that multiple independent MCP or
-		// permission responses were all consumed. Rebuild rather than guess.
-		if (results.length + Number(Boolean(permission)) !== 1 ||
-			(permission && !permissionResult) || results.some(({ message }) => !message) ||
+		if ((permission && !permissionResult) || results.some(({ message }) => !message) ||
 			prefix.slice(parkedStart + 1).some((message) => message.role !== "toolResult" || !resultIds.has(message.toolCallId)) ||
 			prefix.length - parkedStart - 1 !== resultIds.size) return false;
 
-		// Install before resolving the parked request: a fast update must not slip past.
-		let activity!: () => void;
-		const activityObserved = new Promise<"activity">((resolve) => { activity = () => resolve("activity"); });
-		binding.steerActivityWaiter = activity;
+		// ACP tool-call IDs and locally generated Pi IDs are unrelated. Count
+		// distinct terminal ACP IDs after delivery, rather than comparing the two.
+		const expectedReceipts = results.length + Number(Boolean(permission));
+		const receiptIds = new Set<string>();
+		let receiptResult: "receipts" | "failed" | undefined;
+		let receipt!: (id: string, status: string) => void;
+		const receiptsObserved = new Promise<"receipts" | "failed">((resolve) => {
+			receipt = (id, status) => {
+				if (receiptResult === "failed") return;
+				if (status === "failed" || status === "cancelled") receiptResult = "failed";
+				else if (status === "completed") {
+					receiptIds.add(id);
+					if (receiptIds.size >= expectedReceipts) receiptResult = "receipts";
+				}
+				if (receiptResult) resolve(receiptResult);
+			};
+		});
+		binding.steerReceiptWaiter = receipt;
 		// Preserve the exact emitted assistant fingerprint across the cancelled turn.
 		this.commitProgress(binding, binding.writer.message);
 		// Set the abort flag synchronously before resolving any MCP promise, so a
@@ -1015,31 +1026,36 @@ export class AntigravityRuntime {
 		}
 		abortTurn(binding);
 		let timer: ReturnType<typeof setTimeout> | undefined;
-		let resumed: "activity" | "completed" | "timeout";
+		let resumed: "receipts" | "failed" | "completed" | "timeout";
 		try {
 			resumed = await Promise.race([
-				activityObserved,
+				receiptsObserved,
 				completion.then(() => "completed" as const),
-				new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), 2_000); }),
+				new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), 5_000); }),
 			]);
 		} finally {
 			clearTimeout(timer);
-			if (binding.steerActivityWaiter === activity) binding.steerActivityWaiter = undefined;
+			if (binding.steerReceiptWaiter === receipt) binding.steerReceiptWaiter = undefined;
 		}
-		if (resumed === "timeout") {
-			// invalidateBinding defers closing a running turn, so close it now to
-			// release its queue before the rebuild is attempted.
-			await binding.connection.close();
+		if (resumed === "failed" || receiptResult === "failed" || resumed === "timeout" ||
+			(resumed === "completed" && receiptResult !== "receipts")) {
+			// Set the reason before closing: close handling otherwise records a generic drop.
+			binding.closeReason = "Pi steered while Antigravity had Pi tool calls parked";
+			if (binding.turnCompletion === completion) await binding.connection.close();
 			await completion;
 			return false;
 		}
-		if (resumed === "activity" && binding.turnCompletion === completion && !binding.turnResponseReceived) {
+		// A response may already be queued behind the final receipt on stdio.
+		// Allow the response already in transit to be dispatched before cancelling.
+		if (resumed === "receipts") await new Promise<void>((resolve) => setTimeout(resolve, 10));
+		if (binding.turnCompletion === completion && !binding.turnResponseReceived) {
 			void binding.connection.cancel(binding.session.sessionId).catch(() => undefined);
 			const stopped = await Promise.race([completion.then(() => true), new Promise<false>((resolve) => {
 				timer = setTimeout(() => resolve(false), 1_500);
 			})]);
 			clearTimeout(timer);
 			if (!stopped) {
+				binding.closeReason = "Pi steered while Antigravity had Pi tool calls parked";
 				await binding.connection.close();
 				await completion;
 				return false;
@@ -1423,14 +1439,8 @@ export class AntigravityRuntime {
 	private consumeUpdate(binding: Binding | undefined, notification: SessionNotification): void {
 		if (!binding || notification.sessionId !== binding.session.sessionId) return;
 		const update = notification.update;
-		if (binding.steerActivityWaiter && (
-			(update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") ||
-			(update.sessionUpdate === "agent_thought_chunk" && update.content.type === "text") ||
-			update.sessionUpdate === "tool_call" || update.sessionUpdate === "usage_update"
-		)) {
-			const notify = binding.steerActivityWaiter;
-			binding.steerActivityWaiter = undefined;
-			notify();
+		if (binding.steerReceiptWaiter && update.sessionUpdate === "tool_call_update" && update.status) {
+			binding.steerReceiptWaiter(update.toolCallId, update.status);
 		}
 		const expected = binding.pendingMode ?? { mode: binding.mode, modeId: binding.modeId };
 		if ((notification.update.sessionUpdate === "config_option_update" || notification.update.sessionUpdate === "current_mode_update") &&

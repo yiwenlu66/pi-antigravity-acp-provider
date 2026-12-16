@@ -17,7 +17,7 @@ const model: Model<"antigravity-acp"> = {
 };
 
 describe("steer continuation", () => {
- it.each(["steer-ok", "steer-adverse", "steer-adverse-text", "steer-adverse-thought", "steer-adverse-tool", "steer-natural", "steer-no-proof", "steer-hang", "missing-result", "mismatched-assistant"])("handles %s", async (scenario) => {
+ it.each(["steer-ok", "steer-adverse", "steer-adverse-text", "steer-adverse-thought", "steer-adverse-tool", "steer-natural", "steer-no-proof", "steer-failed", "steer-cancelled", "steer-hang", "missing-result", "mismatched-assistant"])("handles %s", async (scenario) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-steer-"));
   const log = path.join(root, "agent.log");
   const store = new AcpSessionStore(path.join(root, "sessions.json"));
@@ -35,7 +35,7 @@ describe("steer continuation", () => {
   try {
    const original: Context = { messages: [{ role: "user", content: "use bridge", timestamp: 1 }],
     tools: [{ name: "echo", description: "Echo", parameters: Type.Object({ text: Type.String() }) }] };
-   const options = { sessionId: "steer-test", apiKey: "test-key" };
+   const options = { sessionId: `steer-test-${scenario}`, apiKey: "test-key" };
    const first = await runtime.stream(model, original, options).stream.result();
    expect(first.stopReason).toBe("toolUse");
    const call = first.content.find((part) => part.type === "toolCall");
@@ -66,7 +66,8 @@ describe("steer continuation", () => {
      const sequence = entries.map((entry) => entry.method);
      expect(sequence.indexOf("bridge/result")).toBeLessThan(sequence.indexOf("bridge/after-abort"));
      expect(sequence.indexOf("bridge/after-abort")).toBeLessThan(sequence.indexOf("agent/activity"));
-     expect(sequence.indexOf("agent/activity")).toBeLessThan(sequence.indexOf("session/cancel"));
+     expect(sequence.indexOf("agent/activity")).toBeLessThan(sequence.indexOf("agent/receipt"));
+     expect(sequence.indexOf("agent/receipt")).toBeLessThan(sequence.indexOf("session/cancel"));
      expect(entries.find((entry) => entry.method === "session/cancel")?.afterActivity).toBe(true);
      expect(entries.find((entry) => entry.method === "bridge/after-abort")?.result).toContain("Pi cannot accept this tool call");
      expect(cancels).toEqual([before?.acpSessionId]);
@@ -83,7 +84,17 @@ describe("steer continuation", () => {
      expect(entries.some((entry) => entry.method === "bridge/result")).toBe(true);
      expect(entries.some((entry) => entry.method === "agent/activity")).toBe(false);
      expect(cancels).toEqual([]);
-     expect(Date.now() - started).toBeGreaterThanOrEqual(1_800);
+     expect(Date.now() - started).toBeGreaterThanOrEqual(4_800);
+    }
+    if (scenario === "steer-failed" || scenario === "steer-cancelled") {
+     expect(entries.find((entry) => entry.method === "agent/receipt")?.status).toBe(scenario === "steer-failed" ? "failed" : "cancelled");
+     expect(cancels).toEqual([]);
+    }
+    if (scenario === "steer-no-proof" || scenario === "steer-failed" || scenario === "steer-cancelled") {
+     const closeLog = path.join(process.env.PI_CODING_AGENT_DIR!, "antigravity-acp-provider", "close-log.jsonl");
+     const closeEntries = fs.readFileSync(closeLog, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+     expect(closeEntries.some((entry) => entry.key === `sid:${options.sessionId}` &&
+      entry.reason === "Pi steered while Antigravity had Pi tool calls parked")).toBe(true);
     }
     if (scenario === "steer-hang") {
      expect(entries.find((entry) => entry.method === "bridge/result")?.result).toContain("ACTUAL_OUTPUT_");
@@ -91,17 +102,19 @@ describe("steer continuation", () => {
      expect(JSON.stringify(prompts[1].prompt)).toContain(`[tool call echo id=${call.id}]`);
     }
    }
-   if (["steer-adverse", "steer-natural", "steer-no-proof"].includes(scenario)) {
-    console.log(JSON.stringify({ scenario, events: entries.filter((entry) => ["bridge/result", "bridge/after-abort", "agent/activity", "session/cancel", "turn/natural-completion"].includes(entry.method)).map((entry) => ({ ...entry, ...(entry.method === "bridge/result" ? { result: entry.result.slice(0, 14) + "…" } : {}) })), cancels, connections: connections.length, sameSession: prompts[1].sessionId === prompts[0].sessionId, elapsedMs: Date.now() - started }));
+   if (["steer-adverse", "steer-natural", "steer-no-proof", "steer-failed"].includes(scenario)) {
+    console.log(JSON.stringify({ scenario, events: entries.filter((entry) => ["bridge/result", "bridge/after-abort", "agent/activity", "agent/receipt", "session/cancel", "turn/natural-completion"].includes(entry.method)).map((entry) => ({ ...entry, ...(entry.method === "bridge/result" ? { result: entry.result.slice(0, 14) + "…" } : {}) })), cancels, connections: connections.length, sameSession: prompts[1].sessionId === prompts[0].sessionId, elapsedMs: Date.now() - started }));
    }
   } finally { await runtime.close(); fs.rmSync(root, { recursive: true, force: true }); }
  }, 10_000);
- it("rebuilds rather than treating one activity as proof for parallel responses", async () => {
+ it("waits for a distinct completed receipt for each parallel call", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-steer-parallel-"));
+  const log = path.join(root, "agent.log");
   const store = new AcpSessionStore(path.join(root, "sessions.json"));
   const connections: AntigravityAcpConnection[] = [];
   const runtime = new AntigravityRuntime((options) => {
-   const connection = new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fixture, "steer-ok"] });
+   const connection = new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fixture, "steer-parallel"],
+    env: { ...options.env, FAKE_AGENT_LOG_FILE: log } });
    connections.push(connection);
    return connection;
   }, "yolo", store);
@@ -118,8 +131,15 @@ describe("steer continuation", () => {
    const response = await runtime.stream(model, { ...context, messages: [...context.messages, first, ...results,
     { role: "user", content: "summarize", timestamp: 3 }] }, options).stream.result();
    expect(response.stopReason).toBe("stop");
-   expect(connections).toHaveLength(2);
-   expect(store.get(options.sessionId)?.acpSessionId).not.toBe(before);
+   expect(connections).toHaveLength(1);
+   expect(store.get(options.sessionId)?.acpSessionId).toBe(before);
+   const entries = fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+   expect(entries.find((entry) => entry.method === "bridge/result")?.result).toBe("result 0,result 1");
+   const receipts = entries.filter((entry) => entry.method === "agent/receipt");
+   expect(receipts.map((entry) => entry.toolCallId)).toEqual(["acp-tool-1", "acp-tool-1", "acp-tool-2"]);
+   expect(entries.find((entry) => entry.method === "session/cancel")?.receiptsSent).toBe(3);
+   expect(entries.findIndex((entry) => entry.method === "session/cancel")).toBeGreaterThan(entries.lastIndexOf(receipts[2]));
+   console.log(JSON.stringify({ scenario: "parallel", receipts, cancel: entries.find((entry) => entry.method === "session/cancel"), connections: connections.length }));
   } finally { await runtime.close(); fs.rmSync(root, { recursive: true, force: true }); }
  }, 10_000);
 });

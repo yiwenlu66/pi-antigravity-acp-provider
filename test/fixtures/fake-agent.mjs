@@ -24,6 +24,7 @@ let formElicitation = false;
 let hangingPromptId;
 let bridgePromptId;
 let steerActivitySent = false;
+let steerReceiptsSent = 0;
 let mcpServer;
 const tracksAuth = scenario === "headless-auth" || scenario === "browser-auth";
 let authMode = process.env.GEMINI_API_KEY ? "environment key" : "Google account";
@@ -54,7 +55,7 @@ for await (const line of rl) {
 		}
 		if (message.method === "session/cancel" && bridgePromptId !== undefined && scenario?.startsWith("steer-")) {
 			if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
-				JSON.stringify({ method: "session/cancel", afterActivity: steerActivitySent }) + "\n");
+				JSON.stringify({ method: "session/cancel", afterActivity: steerActivitySent, receiptsSent: steerReceiptsSent }) + "\n");
 			// The adverse server acknowledges immediately, even if the result has not
 			// arrived yet. The client must establish the ordering, not this fixture.
 			if (scenario !== "steer-hang" && scenario !== "steer-no-proof") {
@@ -465,7 +466,20 @@ for await (const line of rl) {
 				if (scenario?.startsWith("steer-")) {
 					if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
 						JSON.stringify({ method: "bridge/result", result }) + "\n");
+					const receipt = (toolCallId, status = "completed") => {
+						steerReceiptsSent++;
+						if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
+							JSON.stringify({ method: "agent/receipt", toolCallId, status }) + "\n");
+						notify({ sessionUpdate: "tool_call_update", toolCallId, status });
+					};
 					if (scenario === "steer-no-proof") return;
+					if (scenario === "steer-failed" || scenario === "steer-cancelled") { receipt("acp-tool-1", scenario === "steer-failed" ? "failed" : "cancelled"); return; }
+					if (scenario === "steer-parallel") {
+						receipt("acp-tool-1");
+						receipt("acp-tool-1"); // duplicate must not release the waiter
+						setTimeout(() => receipt("acp-tool-2"), 150);
+						return;
+					}
 					if (scenario?.startsWith("steer-adverse") || scenario === "steer-hang") {
 						const blocked = await invokeMcpTool(mcpServer, "second side effect");
 						if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
@@ -477,9 +491,11 @@ for await (const line of rl) {
 						else if (scenario === "steer-adverse-thought") notify({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "resumed" } });
 						else if (scenario === "steer-adverse-tool") notify({ sessionUpdate: "tool_call", toolCallId: "after-result", title: "resumed" });
 						else usageUpdate(1800);
+						receipt("acp-tool-1");
 						return;
 					}
 					if (scenario === "steer-ok" || scenario === "steer-natural") {
+						receipt("acp-tool-1");
 						bridgePromptId = undefined;
 						if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
 							JSON.stringify({ method: "turn/natural-completion" }) + "\n");
