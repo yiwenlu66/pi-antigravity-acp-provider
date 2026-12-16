@@ -115,6 +115,8 @@ interface Binding {
 	toolFingerprint: string;
 	omittedTools: ToolOmission[];
 	turnCompletion: Promise<void> | undefined;
+	turnResponseReceived: boolean;
+	steerActivityWaiter?: (() => void) | undefined;
 	abortRequested: boolean;
 	/** Why this runtime closed the connection, when it did so itself. */
 	closeReason?: string | undefined;
@@ -827,6 +829,7 @@ export class AntigravityRuntime {
 						binding.contextUsed = undefined;
 						binding.inferences = 0;
 						binding.pendingContextUsed = undefined;
+						binding.turnResponseReceived = false;
 						binding.turnCompletion = new Promise<void>((resolve) => {
 							completeTurn = resolve;
 						});
@@ -841,6 +844,7 @@ export class AntigravityRuntime {
 							{ sessionId: binding.session.sessionId, prompt: parts.prompt },
 							options.signal,
 						);
+						binding.turnResponseReceived = true;
 						if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
 						onTurnAbort = undefined;
 						break;
@@ -981,10 +985,17 @@ export class AntigravityRuntime {
 			pending, message: findToolResult(resultContext, pending.invocation.id, pending.invocation.name),
 		}));
 		const resultIds = new Set([...results.map(({ pending }) => pending.invocation.id), ...(permission ? [permission.id] : [])]);
-		if ((permission && !permissionResult) || results.some(({ message }) => !message) ||
+		// A single session update cannot confirm that multiple independent MCP or
+		// permission responses were all consumed. Rebuild rather than guess.
+		if (results.length + Number(Boolean(permission)) !== 1 ||
+			(permission && !permissionResult) || results.some(({ message }) => !message) ||
 			prefix.slice(parkedStart + 1).some((message) => message.role !== "toolResult" || !resultIds.has(message.toolCallId)) ||
 			prefix.length - parkedStart - 1 !== resultIds.size) return false;
 
+		// Install before resolving the parked request: a fast update must not slip past.
+		let activity!: () => void;
+		const activityObserved = new Promise<"activity">((resolve) => { activity = () => resolve("activity"); });
+		binding.steerActivityWaiter = activity;
 		// Preserve the exact emitted assistant fingerprint across the cancelled turn.
 		this.commitProgress(binding, binding.writer.message);
 		// Set the abort flag synchronously before resolving any MCP promise, so a
@@ -1003,18 +1014,40 @@ export class AntigravityRuntime {
 				: { outcome: { outcome: "cancelled" } });
 		}
 		abortTurn(binding);
-		void binding.connection.cancel(binding.session.sessionId).catch(() => undefined);
 		let timer: ReturnType<typeof setTimeout> | undefined;
-		const stopped = await Promise.race([completion.then(() => true), new Promise<false>((resolve) => {
-			timer = setTimeout(() => resolve(false), 1_500);
-		})]);
-		clearTimeout(timer);
-		if (!stopped) {
+		let resumed: "activity" | "completed" | "timeout";
+		try {
+			resumed = await Promise.race([
+				activityObserved,
+				completion.then(() => "completed" as const),
+				new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), 2_000); }),
+			]);
+		} finally {
+			clearTimeout(timer);
+			if (binding.steerActivityWaiter === activity) binding.steerActivityWaiter = undefined;
+		}
+		if (resumed === "timeout") {
+			// invalidateBinding defers closing a running turn, so close it now to
+			// release its queue before the rebuild is attempted.
 			await binding.connection.close();
 			await completion;
 			return false;
 		}
-		if (isConnectionDead(binding.connection) || binding.needsReconstruction ||
+		if (resumed === "activity" && binding.turnCompletion === completion && !binding.turnResponseReceived) {
+			void binding.connection.cancel(binding.session.sessionId).catch(() => undefined);
+			const stopped = await Promise.race([completion.then(() => true), new Promise<false>((resolve) => {
+				timer = setTimeout(() => resolve(false), 1_500);
+			})]);
+			clearTimeout(timer);
+			if (!stopped) {
+				await binding.connection.close();
+				await completion;
+				return false;
+			}
+		} else {
+			await completion;
+		}
+		if (!binding.turnResponseReceived || isConnectionDead(binding.connection) || binding.needsReconstruction ||
 			binding.expectedAssistantFingerprint !== messageFingerprint(assistant)) return false;
 		binding.messageCount = steerStart;
 		binding.historyFingerprint = messagesFingerprint(prefix);
@@ -1229,6 +1262,7 @@ export class AntigravityRuntime {
 				toolFingerprint: piToolFingerprint(tools),
 				omittedTools,
 				turnCompletion: undefined,
+				turnResponseReceived: false,
 				abortRequested: false,
 				piSessionId,
 				restored,
@@ -1388,6 +1422,16 @@ export class AntigravityRuntime {
 
 	private consumeUpdate(binding: Binding | undefined, notification: SessionNotification): void {
 		if (!binding || notification.sessionId !== binding.session.sessionId) return;
+		const update = notification.update;
+		if (binding.steerActivityWaiter && (
+			(update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") ||
+			(update.sessionUpdate === "agent_thought_chunk" && update.content.type === "text") ||
+			update.sessionUpdate === "tool_call" || update.sessionUpdate === "usage_update"
+		)) {
+			const notify = binding.steerActivityWaiter;
+			binding.steerActivityWaiter = undefined;
+			notify();
+		}
 		const expected = binding.pendingMode ?? { mode: binding.mode, modeId: binding.modeId };
 		if ((notification.update.sessionUpdate === "config_option_update" || notification.update.sessionUpdate === "current_mode_update") &&
 			this.confirmedMode(binding, expected) !== this.permissionMode) {
