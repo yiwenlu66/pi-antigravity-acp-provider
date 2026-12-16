@@ -19,7 +19,7 @@ import {
 
 const directories: string[] = [];
 const originalPiCodingAgentDir = process.env.PI_CODING_AGENT_DIR;
-const defaultToolSettings = { nativeWorkflows: false, disabledTools: [] };
+const defaultToolSettings = { nativeWorkflows: false, steerContinuation: true, disabledTools: [] };
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -95,6 +95,16 @@ describe("permission configuration", () => {
 		expect(loadConfig(file).toolActivity).toBe("full");
 		saveToolActivityMode("compact", file);
 		expect(loadConfig(file).toolActivity).toBe("compact");
+	});
+
+	it("defaults steer continuation on and preserves an explicit opt-out", () => {
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-acp-steer-config-"));
+		directories.push(directory);
+		const file = path.join(directory, "config.json");
+		expect(loadConfig(file).steerContinuation).toBe(true);
+		fs.writeFileSync(file, JSON.stringify({ steerContinuation: false }));
+		savePermissionMode("default", file);
+		expect(loadConfig(file).steerContinuation).toBe(false);
 	});
 
 	it("loads a reconstruction budget only when it is a usable character count", () => {

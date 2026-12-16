@@ -23,6 +23,7 @@ let elicitationPromptId;
 let formElicitation = false;
 let hangingPromptId;
 let bridgePromptId;
+let steerCancelPending = false;
 let mcpServer;
 const tracksAuth = scenario === "headless-auth" || scenario === "browser-auth";
 let authMode = process.env.GEMINI_API_KEY ? "environment key" : "Google account";
@@ -51,7 +52,9 @@ for await (const line of rl) {
 			send({ jsonrpc: "2.0", id: permissionPromptId, result: { stopReason: "cancelled" } });
 			permissionPromptId = undefined;
 		}
-		if (message.method === "session/cancel" && bridgePromptId !== undefined) {
+		if (message.method === "session/cancel" && bridgePromptId !== undefined && scenario?.startsWith("steer-")) {
+			steerCancelPending = true;
+		} else if (message.method === "session/cancel" && bridgePromptId !== undefined) {
 			send({ jsonrpc: "2.0", id: bridgePromptId, result: { stopReason: "cancelled" } });
 			bridgePromptId = undefined;
 		}
@@ -59,7 +62,7 @@ for await (const line of rl) {
 	}
 	const { id, method, params } = message;
 	if (process.env.FAKE_AGENT_LOG_FILE && method) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
-		JSON.stringify({ method, ...(["initialize", "session/new", "session/load", "session/resume"].includes(method) ? { params } : {}), ...(method === "session/prompt" ? { prompt: params.prompt, mode } : {}), ...(method === "session/set_mode" ? { modeId: params.modeId } : {}) }) + "\n");
+		JSON.stringify({ method, ...(["initialize", "session/new", "session/load", "session/resume"].includes(method) ? { params } : {}), ...(method === "session/prompt" ? { prompt: params.prompt, sessionId: params.sessionId, mode } : {}), ...(method === "session/set_mode" ? { modeId: params.modeId } : {}) }) + "\n");
 	if (id === "question-1" && method === undefined) {
 		if (elicitationPromptId === undefined) continue;
 		if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
@@ -452,6 +455,21 @@ for await (const line of rl) {
 					}, 250);
 				});
 			void invocation.then(async (result) => {
+				if (scenario?.startsWith("steer-")) {
+					if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
+						JSON.stringify({ method: "bridge/result", result }) + "\n");
+					if (scenario === "steer-hang") {
+						const blocked = await invokeMcpTool(mcpServer, "second side effect");
+						if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
+							JSON.stringify({ method: "bridge/after-abort", result: blocked }) + "\n");
+						return;
+					}
+					if (steerCancelPending && bridgePromptId === id) {
+						bridgePromptId = undefined;
+						send({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } });
+						return;
+					}
+				}
 				if (text.includes("bridge delayed")) await new Promise((resolve) => setTimeout(resolve, 500));
 				if (bridgePromptId !== id) return;
 				bridgePromptId = undefined;

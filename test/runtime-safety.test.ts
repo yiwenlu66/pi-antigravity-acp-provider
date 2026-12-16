@@ -32,7 +32,7 @@ function setup(
 	scenario?: string,
 	mode: PermissionMode = "yolo",
 	store?: AcpSessionStore,
-	runtimeOptions?: { maxBindings?: number; idleMs?: number; modeIds?: string[]; restoredModeIds?: string[]; emitModeUpdates?: boolean; reconstructionChars?: number },
+	runtimeOptions?: { maxBindings?: number; idleMs?: number; modeIds?: string[]; restoredModeIds?: string[]; emitModeUpdates?: boolean; reconstructionChars?: number; steerContinuation?: boolean },
 ) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-runtime-safety-")); roots.push(root);
 	const log = path.join(root, "calls.jsonl"); fs.writeFileSync(log, "");
@@ -621,7 +621,7 @@ describe("steering during Pi tool continuations", () => {
 		["permission", "after"],
 		["native question", "after"],
 	] as const)("sends the steer immediately when it arrives with a %s result (%s)", async (request, order) => {
-		const { runtime, connections, entries } = setup(undefined, "default");
+		const { runtime, connections, entries } = setup(undefined, "default", undefined, { steerContinuation: false });
 		const options = { sessionId: "steered", apiKey: "test-key" };
 		const original = user(request);
 		const older = order === "rewritten"

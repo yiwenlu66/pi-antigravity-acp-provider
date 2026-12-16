@@ -150,6 +150,7 @@ export interface AntigravityRuntimeOptions {
 	toolActivityMode?: ToolActivityMode;
 	/** Characters of Pi history replayed into a rebuilt Antigravity session. */
 	reconstructionChars?: number;
+	steerContinuation?: boolean;
 }
 
 export interface RuntimeSnapshot {
@@ -204,6 +205,7 @@ export class AntigravityRuntime {
 	private readonly maxBindings: number;
 	private readonly idleMs: number;
 	private readonly reconstructionChars: number;
+	private readonly steerContinuation: boolean;
 	private readonly metrics = new RuntimeMetrics();
 	private permissionMode: PermissionMode;
 	private toolActivityMode: ToolActivityMode;
@@ -220,6 +222,7 @@ export class AntigravityRuntime {
 		this.ensureAgent = connectionFactory === undefined;
 		this.permissionMode = permissionMode;
 		this.toolActivityMode = options?.toolActivityMode ?? "compact";
+		this.steerContinuation = options?.steerContinuation ?? true;
 		this.sessionStore = sessionStore ?? (this.ensureAgent ? new AcpSessionStore() : undefined);
 		this.maxBindings = positiveInt(options?.maxBindings ?? process.env.PI_ANTIGRAVITY_MAX_BINDINGS, DEFAULT_MAX_BINDINGS, 1);
 		this.idleMs = positiveInt(options?.idleMs ?? process.env.PI_ANTIGRAVITY_BINDING_IDLE_MS, DEFAULT_BINDING_IDLE_MS, 1);
@@ -664,12 +667,16 @@ export class AntigravityRuntime {
 			let replayFrom: number | undefined;
 			const parked = binding.permission || binding.pendingTools.size > 0;
 			const parkedStart = parked ? parkedContextStart(binding, context.messages) : undefined;
-			if (parkedStart !== undefined && context.messages.slice(parkedStart).some((message) => message.role === "user")) {
-				// Returning a tool result would let the old prompt run on without the
-				// steer. Reconstruct with the result in history and the steer as input.
-				replayFrom = parkedStart;
-				await this.invalidateBinding(binding, "Pi steered while Antigravity had Pi tool calls parked");
+			const steerOffset = parkedStart === undefined ? -1 : context.messages.slice(parkedStart).findIndex((message) => message.role === "user");
+			if (parkedStart !== undefined && steerOffset >= 0) {
+				const steerStart = parkedStart + steerOffset;
+				const continued = this.steerContinuation && await this.continueAfterSteer(binding, context, parkedStart, steerStart);
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
+				if (!continued) {
+					replayFrom = parkedStart;
+					await this.invalidateBinding(binding, "Pi steered while Antigravity had Pi tool calls parked");
+					this.assertSessionEpoch(key, epoch, sessionEpoch);
+				}
 			} else if (parked) {
 				const permission = binding.permission;
 				const permissionResult = permission ? findPermissionResult(context, permission.id) : undefined;
@@ -955,6 +962,65 @@ export class AntigravityRuntime {
 		} finally {
 			this.releaseBusyKey(key);
 		}
+	}
+
+	private async continueAfterSteer(binding: Binding, context: Context, parkedStart: number, steerStart: number): Promise<boolean> {
+		const completion = binding.turnCompletion;
+		const assistant = context.messages[parkedStart];
+		const prefix = context.messages.slice(0, steerStart);
+		// The prefix must still be the original prompt plus the exact assistant tool slice
+		// and its results. A checkpoint match alone does not prove a rewritten prefix safe.
+		if (!completion || !binding.writer || parkedStart !== binding.pendingContextCount ||
+			messagesFingerprint(prefix.slice(0, parkedStart)) !== binding.pendingContextFingerprint ||
+			assistant?.role !== "assistant" || messageFingerprint(assistant) !== messageFingerprint(binding.writer.message) ||
+			binding.instructionsFingerprint !== instructionFingerprint(context)) return false;
+		const resultContext = { ...context, messages: prefix };
+		const permission = binding.permission;
+		const permissionResult = permission ? findPermissionResult(resultContext, permission.id) : undefined;
+		const results = [...binding.pendingTools.values()].map((pending) => ({
+			pending, message: findToolResult(resultContext, pending.invocation.id, pending.invocation.name),
+		}));
+		const resultIds = new Set([...results.map(({ pending }) => pending.invocation.id), ...(permission ? [permission.id] : [])]);
+		if ((permission && !permissionResult) || results.some(({ message }) => !message) ||
+			prefix.slice(parkedStart + 1).some((message) => message.role !== "toolResult" || !resultIds.has(message.toolCallId)) ||
+			prefix.length - parkedStart - 1 !== resultIds.size) return false;
+
+		// Preserve the exact emitted assistant fingerprint across the cancelled turn.
+		this.commitProgress(binding, binding.writer.message);
+		// Set the abort flag synchronously before resolving any MCP promise, so a
+		// server racing cancellation cannot dispatch a second Pi side effect.
+		binding.abortRequested = true;
+		for (const { pending, message } of results) {
+			binding.pendingTools.delete(pending.invocation.id);
+			pending.resolve(toMcpToolResult(message as ToolResultMessage));
+		}
+		if (permission && permissionResult) {
+			binding.permission = undefined;
+			clearTimeout(permission.timer);
+			permission.resolve(!permissionResult.cancelled && permissionResult.optionId &&
+				permission.request.options.some((option) => option.optionId === permissionResult.optionId)
+				? { outcome: { outcome: "selected", optionId: permissionResult.optionId } }
+				: { outcome: { outcome: "cancelled" } });
+		}
+		abortTurn(binding);
+		void binding.connection.cancel(binding.session.sessionId).catch(() => undefined);
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const stopped = await Promise.race([completion.then(() => true), new Promise<false>((resolve) => {
+			timer = setTimeout(() => resolve(false), 1_500);
+		})]);
+		clearTimeout(timer);
+		if (!stopped) {
+			await binding.connection.close();
+			await completion;
+			return false;
+		}
+		if (isConnectionDead(binding.connection) || binding.needsReconstruction ||
+			binding.expectedAssistantFingerprint !== messageFingerprint(assistant)) return false;
+		binding.messageCount = steerStart;
+		binding.historyFingerprint = messagesFingerprint(prefix);
+		binding.expectedAssistantFingerprint = undefined;
+		this.persistBinding(binding);
+		return true;
 	}
 
 	private async awaitContinuation(binding: Binding, signal?: AbortSignal): Promise<void> {

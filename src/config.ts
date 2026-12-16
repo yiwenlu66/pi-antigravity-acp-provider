@@ -11,6 +11,7 @@ export interface AntigravityAcpConfig {
 	runtimeUpdates: RuntimeUpdateMode;
 	toolActivity: ToolActivityMode;
 	nativeWorkflows: boolean;
+	steerContinuation: boolean;
 	/** Characters of Pi history replayed into a rebuilt Antigravity session. */
 	reconstructionChars?: number;
 	enabledTools?: string[];
@@ -62,6 +63,7 @@ export function loadConfig(file = resolveConfigPath()): AntigravityAcpConfig {
 			runtimeUpdates?: unknown;
 			toolActivity?: unknown;
 			nativeWorkflows?: unknown;
+			steerContinuation?: unknown;
 			reconstructionChars?: unknown;
 			enabledTools?: unknown;
 			disabledTools?: unknown;
@@ -71,6 +73,7 @@ export function loadConfig(file = resolveConfigPath()): AntigravityAcpConfig {
 			runtimeUpdates: isRuntimeUpdateMode(parsed.runtimeUpdates) ? parsed.runtimeUpdates : "automatic",
 			toolActivity: isToolActivityMode(parsed.toolActivity) ? parsed.toolActivity : "compact",
 			nativeWorkflows: parsed.nativeWorkflows === true,
+			steerContinuation: parsed.steerContinuation !== false,
 			...(isReconstructionChars(parsed.reconstructionChars) ? { reconstructionChars: parsed.reconstructionChars } : {}),
 			...(parsed.enabledTools === undefined ? {} : { enabledTools: parseToolNames(parsed.enabledTools) }),
 			disabledTools: parseToolNames(parsed.disabledTools),
@@ -78,7 +81,7 @@ export function loadConfig(file = resolveConfigPath()): AntigravityAcpConfig {
 	} catch {
 		// Missing or malformed configuration uses the documented defaults.
 	}
-	return { permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact", nativeWorkflows: false, disabledTools: [] };
+	return { permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact", nativeWorkflows: false, steerContinuation: true, disabledTools: [] };
 }
 
 function parseToolNames(value: unknown): string[] {
