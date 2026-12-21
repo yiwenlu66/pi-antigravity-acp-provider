@@ -141,4 +141,42 @@ describe("restoreModels", () => {
 		]);
 		expect(restored).toEqual([carbon]);
 	});
+
+	it("merges legacy split single-tier xhigh entries back into their base model", () => {
+		const neon = discovered[0]!;
+		const restored = restoreModels([
+			{
+				...neon,
+				id: "gemini-4-neon",
+				name: "Gemini Neon",
+				thinkingLevelMap: {
+					off: null,
+					minimal: null,
+					low: "gemini-4-neon-low",
+					medium: "gemini-4-neon-medium",
+					high: "gemini-4-neon-high",
+					xhigh: null,
+					max: null,
+				},
+			},
+			{
+				...neon,
+				id: "gemini-4-neon-xhigh",
+				name: "Gemini Neon (Extra)",
+				thinkingLevelMap: {
+					off: null,
+					minimal: null,
+					low: null,
+					medium: null,
+					high: null,
+					xhigh: "gemini-4-neon-xhigh",
+					max: null,
+				},
+			},
+		]);
+		expect(restored).toHaveLength(1);
+		expect(restored[0]?.id).toBe("gemini-4-neon");
+		expect(restored[0]?.thinkingLevelMap?.xhigh).toBe("gemini-4-neon-xhigh");
+		expect(resolveAcpModelId(restored[0]!, "xhigh")).toBe("gemini-4-neon-xhigh");
+	});
 });

@@ -65,6 +65,7 @@ export const FALLBACK_MODELS: readonly Model<typeof API_ID>[] = [
 		low: "gemini-4-neon-low",
 		medium: "gemini-4-neon-medium",
 		high: "gemini-4-neon-high",
+		xhigh: "gemini-4-neon-xhigh",
 	}),
 	reasoningModel("gemini-4-carbon", "Gemini 4 Carbon", {
 		low: "gemini-4-carbon-low",
@@ -166,7 +167,43 @@ export function restoreModels(stored: readonly unknown[]): Model<typeof API_ID>[
 		}
 		ids.add(id);
 	}
-	return restored;
+	return mergeSplitRestoredTiers(restored);
+}
+
+/** Merge orphaned single-tier entries (e.g. `gemini-4-neon-xhigh` persisted by an
+ * earlier version that did not recognize `(Extra)` labels) back into their base
+ * model so stale cached catalogs heal before the next online discovery. */
+function mergeSplitRestoredTiers(models: readonly Model<typeof API_ID>[]): Model<typeof API_ID>[] {
+	const byId = new Map<string, number>();
+	const merged = [...models];
+	for (let i = 0; i < merged.length; i++) byId.set(merged[i]!.id, i);
+	const consumed = new Set<number>();
+	for (let i = 0; i < merged.length; i++) {
+		const entry = merged[i]!;
+		if (!entry.reasoning || !entry.thinkingLevelMap) continue;
+		const split = splitEffortSuffix(entry.id);
+		if (!split) continue;
+		const baseIndex = byId.get(split.base);
+		if (baseIndex === undefined) continue;
+		const base = merged[baseIndex]!;
+		if (!base.reasoning || !base.thinkingLevelMap) continue;
+		if (base.thinkingLevelMap[split.effort]) continue;
+		const entryEfforts = (["low", "medium", "high", "xhigh"] as const).filter(
+			(effort) => typeof entry.thinkingLevelMap?.[effort] === "string",
+		);
+		if (entryEfforts.length !== 1 || entryEfforts[0] !== split.effort) continue;
+		const tierId = entry.thinkingLevelMap[split.effort];
+		if (typeof tierId !== "string") continue;
+		const variants: Variants = {};
+		for (const effort of ["low", "medium", "high", "xhigh"] as const) {
+			const value = base.thinkingLevelMap[effort];
+			if (typeof value === "string") variants[effort] = value;
+		}
+		variants[split.effort] = tierId;
+		merged[baseIndex] = reasoningModel(base.id, base.name, variants);
+		consumed.add(i);
+	}
+	return merged.filter((_, i) => !consumed.has(i));
 }
 
 export type ModelEffort = "low" | "medium" | "high" | "xhigh";
@@ -274,9 +311,11 @@ function baseModel(
 }
 
 function effortFromName(name: string): { baseName: string; effort: Effort } | undefined {
-	const match = name.trim().match(/^(.+?)\s*\((low|medium|high|xhigh)\)$/iu);
+	const match = name.trim().match(/^(.+?)\s*\((low|medium|high|xhigh|extra(?:\s+high)?)\)$/iu);
 	if (!match?.[1] || !match[2]) return undefined;
-	return { baseName: match[1].trim(), effort: match[2].toLowerCase() as Effort };
+	const raw = match[2].toLowerCase();
+	const effort: Effort = raw.startsWith("extra") ? "xhigh" : (raw as Effort);
+	return { baseName: match[1].trim(), effort };
 }
 
 function effortFromId(id: string): { baseName: string; effort: Effort } | undefined {

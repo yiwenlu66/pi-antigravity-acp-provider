@@ -104,6 +104,21 @@ describe("xhigh tier handling", () => {
 		expect(models[0]?.thinkingLevelMap?.max).toBeNull();
 	});
 
+	it("groups server-advertised (Extra) and (Extra High) variants into xhigh even when display name omits generation number", () => {
+		const models = projectModels([
+			{ modelId: "gemini-4-neon-low", name: "Gemini Neon (Low)" },
+			{ modelId: "gemini-4-neon-medium", name: "Gemini Neon (Medium)" },
+			{ modelId: "gemini-4-neon-high", name: "Gemini Neon (High)" },
+			{ modelId: "gemini-4-neon-xhigh", name: "Gemini Neon (Extra)" },
+			{ modelId: "gemini-4-carbon-high", name: "Gemini Carbon (High)" },
+			{ modelId: "gemini-4-carbon-xhigh", name: "Gemini Carbon (Extra High)" },
+		]);
+		expect(models.map((model) => model.id)).toEqual(["gemini-4-neon", "gemini-4-carbon"]);
+		expect(models[0]?.thinkingLevelMap?.xhigh).toBe("gemini-4-neon-xhigh");
+		expect(models[1]?.thinkingLevelMap?.xhigh).toBe("gemini-4-carbon-xhigh");
+		expect(resolveAcpModelId(models[0]!, "xhigh")).toBe("gemini-4-neon-xhigh");
+	});
+
 	it("resolves xhigh to the xhigh id when present and clamps to high otherwise", () => {
 		const hydrogen = FALLBACK_MODELS.find((model) => model.id === "gemini-4-hydrogen")!;
 		const argon = FALLBACK_MODELS.find((model) => model.id === "gemini-4-argon")!;
