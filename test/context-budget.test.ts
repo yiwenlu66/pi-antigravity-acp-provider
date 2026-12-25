@@ -251,6 +251,77 @@ describe("bounded context reconstruction", () => {
 		expect(history).not.toContain("OLDER_SUMMARY_CANARY");
 	});
 
+	it("frames a parked-steer rebuild as an interruption without dropping unfinished work", () => {
+		const notification = "Inbox update: 1 message pending your read across all conversations; #yiwen-secretariat:9c728e6a";
+		const context: Context = { messages: [
+			{ role: "user", content: "ROOT_REQUEST: generate unified avatars for 16 members; preview first", timestamp: 1 },
+			assistant([{ type: "toolCall", id: "read-feedback", name: "bash", arguments: { command: "raft inbox read" } }]),
+			result("FULL_FEEDBACK: square frame, display names such as Atlas, Token-Master, Tower", "read-feedback", "bash"),
+			assistant([
+				{ type: "text", text: "Applying the rename and sending the announcement." },
+				{ type: "toolCall", id: "call-rename", name: "bash", arguments: { command: "raft message rename" } },
+				{ type: "toolCall", id: "call-send", name: "bash", arguments: { command: "raft message send" } },
+			]),
+			result("RENAMED: #yiwen-secretariat; 18 members added", "call-rename", "bash"),
+			{ role: "toolResult", toolCallId: "call-send", toolName: "bash", isError: true,
+				content: [{ type: "text", text: "SEND_HELD_AS_DRAFT: announcement NOT delivered; own mute succeeded" }], timestamp: 4 },
+			{ role: "user", content: notification, timestamp: 5 },
+		] };
+		const { prompt } = build(context, true, undefined, 3);
+		const resource = resourceText(prompt[0]);
+		expect(resource.length).toBeLessThanOrEqual(LIMIT);
+		expect(resource).toContain("ROOT_REQUEST: generate unified avatars");
+		expect(resource).toContain("FULL_FEEDBACK: square frame");
+		expect(resource).toContain("RENAMED: #yiwen-secretariat; 18 members added");
+		expect(resource).toContain("## Tool result (bash id=call-rename)");
+		expect(resource).toContain("## Tool result (bash id=call-send, error)");
+		expect(resource).toContain("SEND_HELD_AS_DRAFT: announcement NOT delivered");
+		expect(resource).not.toContain(notification);
+		const noticeIndex = prompt.findIndex((block) => block.type === "text" && block.text.startsWith("# Interrupted tool turn (rebuild notice)"));
+		expect(noticeIndex).toBeGreaterThan(0);
+		const notice = prompt[noticeIndex]!;
+		if (notice.type !== "text") throw new Error("expected notice text");
+		expect(notice.text).toContain("2 tool results returned before the interruption, 1 marked error");
+		expect(notice.text).toContain("not a replacement or cancellation");
+		expect(notice.text).toContain("failed or rejected tool result means its action did not complete");
+		expect(notice.text).toContain("Do not re-run tool calls whose results already show success");
+		expect(prompt[noticeIndex + 1]).toEqual({ type: "text", text: "\n\n---\n\n# Current Pi user request" });
+		expect(prompt.slice(noticeIndex + 2)).toEqual([{ type: "text", text: notification }]);
+	});
+
+	it("keeps the interruption notice and failed tool status under the shipped budget", () => {
+		const notification = "Inbox update: 1 message pending your read; cross-thread BP review request";
+		const context: Context = { messages: [
+			{ role: "user", content: "HUGE_OLD_REQUEST " + "h".repeat(220_000), timestamp: 0 },
+			assistant([{ type: "toolCall", id: "call-send", name: "bash", arguments: { command: "raft message send" } }]),
+			{ role: "toolResult", toolCallId: "call-send", toolName: "bash", isError: true,
+				content: [{ type: "text", text: "SEND_HELD_AS_DRAFT: announcement NOT delivered" }], timestamp: 3 },
+			{ role: "user", content: notification, timestamp: 4 },
+		] };
+		const { prompt } = buildPromptParts(context, true, undefined, 1);
+		const resource = resourceText(prompt[0]);
+		expect(resource.length).toBeLessThanOrEqual(200_000);
+		expect(resource).toContain("[truncated older context]");
+		expect(resource).toContain("## Tool result (bash id=call-send, error)");
+		expect(resource).toContain("SEND_HELD_AS_DRAFT: announcement NOT delivered");
+		expect(resource).not.toContain(notification);
+		const notice = prompt.find((block) => block.type === "text" && block.text.startsWith("# Interrupted tool turn (rebuild notice)"));
+		if (!notice || notice.type !== "text") throw new Error("missing notice");
+		expect(notice.text).toContain("1 tool result returned before the interruption, 1 marked error");
+		expect(prompt.at(-1)).toEqual({ type: "text", text: notification });
+	});
+
+	it("still rejects a parked-steer rebuild whose active tool turn exceeds the budget", () => {
+		const context: Context = { messages: [
+			{ role: "user", content: "REQUEST", timestamp: 1 },
+			assistant([{ type: "toolCall", id: "call-1", name: "SECRET" + "n".repeat(LIMIT), arguments: {} }]),
+			{ role: "toolResult", toolCallId: "call-1", toolName: "SECRET", isError: true,
+				content: [{ type: "text", text: "RESULT" }], timestamp: 3 },
+			{ role: "user", content: "interrupting notice", timestamp: 4 },
+		] };
+		expect(() => build(context, true, undefined, 1)).toThrow("latest Pi tool turn does not fit");
+	});
+
 	it("replays Pi's whole post-compaction projection at the shipped budget", () => {
 		const { prompt } = buildPromptParts(compacted("SUMMARY_CANARY", 60_000, 30_000, 2), true);
 		const history = resourceText(prompt[0]);
