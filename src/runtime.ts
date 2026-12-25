@@ -120,6 +120,8 @@ interface Binding {
 	abortRequested: boolean;
 	/** Why this runtime closed the connection, when it did so itself. */
 	closeReason?: string | undefined;
+	/** Machine-readable sub-reason for close-log attribution, e.g. a parked-steer fallback code. */
+	closeCode?: string | undefined;
 	/** A drop arrived while a turn was streaming: close after that turn instead of under it. */
 	closeWhenIdle?: string | undefined;
 	piSessionId: string | undefined;
@@ -127,6 +129,8 @@ interface Binding {
 	lastUsedAt: number;
 	lastUsedSeq: number;
 }
+
+type SteerContinueResult = { continued: true } | { continued: false; reason: string };
 
 export interface PermissionView {
 	id: string;
@@ -672,10 +676,13 @@ export class AntigravityRuntime {
 			const steerOffset = parkedStart === undefined ? -1 : context.messages.slice(parkedStart).findIndex((message) => message.role === "user");
 			if (parkedStart !== undefined && steerOffset >= 0) {
 				const steerStart = parkedStart + steerOffset;
-				const continued = this.steerContinuation && await this.continueAfterSteer(binding, context, parkedStart, steerStart);
+				const continuation: SteerContinueResult = this.steerContinuation
+					? await this.continueAfterSteer(binding, context, parkedStart, steerStart)
+					: { continued: false, reason: "disabled" };
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
-				if (!continued) {
+				if (!continuation.continued) {
 					replayFrom = parkedStart;
+					binding.closeCode = `parked_steer:${continuation.reason}`;
 					await this.invalidateBinding(binding, "Pi steered while Antigravity had Pi tool calls parked");
 					this.assertSessionEpoch(key, epoch, sessionEpoch);
 				}
@@ -957,7 +964,7 @@ export class AntigravityRuntime {
 				if (binding.closeWhenIdle) {
 					binding.closeReason = binding.closeReason ?? binding.closeWhenIdle;
 					binding.closeWhenIdle = undefined;
-					recordClose(binding.closeReason, { key: binding.key, session: binding.session.sessionId, deferred: true });
+					recordClose(binding.closeReason, { key: binding.key, session: binding.session.sessionId, deferred: true, code: binding.closeCode });
 					await Promise.allSettled([binding.connection.close(), binding.bridge?.close() ?? Promise.resolve()]);
 				}
 				if (!persistent) await this.dropBinding(key, binding);
@@ -968,42 +975,66 @@ export class AntigravityRuntime {
 		}
 	}
 
-	private async continueAfterSteer(binding: Binding, context: Context, parkedStart: number, steerStart: number): Promise<boolean> {
+	private async continueAfterSteer(binding: Binding, context: Context, parkedStart: number, steerStart: number): Promise<SteerContinueResult> {
+		const fallback = (reason: string): SteerContinueResult => ({ continued: false, reason });
 		const completion = binding.turnCompletion;
 		const assistant = context.messages[parkedStart];
 		const prefix = context.messages.slice(0, steerStart);
 		// The prefix must still be the original prompt plus the exact assistant tool slice
 		// and its results. A checkpoint match alone does not prove a rewritten prefix safe.
-		if (!completion || !binding.writer || parkedStart !== binding.pendingContextCount ||
-			messagesFingerprint(prefix.slice(0, parkedStart)) !== binding.pendingContextFingerprint ||
-			assistant?.role !== "assistant" || messageFingerprint(assistant) !== messageFingerprint(binding.writer.message) ||
-			binding.instructionsFingerprint !== instructionFingerprint(context)) return false;
+		if (!completion) return fallback("no_turn_in_flight");
+		if (!binding.writer) return fallback("no_writer");
+		if (parkedStart !== binding.pendingContextCount) return fallback("parked_start_mismatch");
+		if (messagesFingerprint(prefix.slice(0, parkedStart)) !== binding.pendingContextFingerprint) return fallback("prefix_mismatch");
+		if (assistant?.role !== "assistant") return fallback("assistant_missing");
+		if (messageFingerprint(assistant) !== messageFingerprint(binding.writer.message)) return fallback("assistant_mismatch");
+		if (binding.instructionsFingerprint !== instructionFingerprint(context)) return fallback("instructions_changed");
 		const resultContext = { ...context, messages: prefix };
 		const permission = binding.permission;
 		const permissionResult = permission ? findPermissionResult(resultContext, permission.id) : undefined;
+		if (permission && !permissionResult) return fallback("permission_result_missing");
 		const results = [...binding.pendingTools.values()].map((pending) => ({
 			pending, message: findToolResult(resultContext, pending.invocation.id, pending.invocation.name),
 		}));
+		if (results.some(({ message }) => !message)) return fallback("tool_result_missing");
 		const resultIds = new Set([...results.map(({ pending }) => pending.invocation.id), ...(permission ? [permission.id] : [])]);
-		if ((permission && !permissionResult) || results.some(({ message }) => !message) ||
-			prefix.slice(parkedStart + 1).some((message) => message.role !== "toolResult" || !resultIds.has(message.toolCallId)) ||
-			prefix.length - parkedStart - 1 !== resultIds.size) return false;
+		if (prefix.slice(parkedStart + 1).some((message) => message.role !== "toolResult" || !resultIds.has(message.toolCallId))) {
+			return fallback("unexpected_prefix_message");
+		}
+		if (prefix.length - parkedStart - 1 !== resultIds.size) return fallback("result_count_mismatch");
 
-		// ACP tool-call IDs and locally generated Pi IDs are unrelated. Count
-		// distinct terminal ACP IDs after delivery, rather than comparing the two.
+		// ACP tool-call IDs and locally generated Pi IDs are unrelated, so receipts are
+		// counted as distinct terminal ACP IDs after delivery. A `failed` status is the
+		// ACP session's acknowledgement of a delivered error result when -- and only when --
+		// the Pi tool result it confirms was `isError: true`: those errors are normal
+		// business outcomes (a refused send, a failed command) whose result reached the
+		// session. Any failure beyond the delivered error count, and every cancelled
+		// receipt, leaves delivery unconfirmed and still forces a fresh rebuild.
 		const expectedReceipts = results.length + Number(Boolean(permission));
+		let errorReceiptAllowance = permission ? 0 : results.filter(({ message }) => message?.isError === true).length;
 		const receiptIds = new Set<string>();
-		let receiptResult: "receipts" | "failed" | undefined;
+		let receiptFailure: string | undefined;
 		let receipt!: (id: string, status: string) => void;
 		const receiptsObserved = new Promise<"receipts" | "failed">((resolve) => {
 			receipt = (id, status) => {
-				if (receiptResult === "failed") return;
-				if (status === "failed" || status === "cancelled") receiptResult = "failed";
-				else if (status === "completed") {
-					receiptIds.add(id);
-					if (receiptIds.size >= expectedReceipts) receiptResult = "receipts";
+				if (receiptFailure !== undefined) return;
+				if (status === "cancelled") {
+					receiptFailure = "receipt_cancelled";
+					resolve("failed");
+					return;
 				}
-				if (receiptResult) resolve(receiptResult);
+				if (status !== "completed" && status !== "failed") return;
+				if (receiptIds.has(id)) return;
+				if (status === "failed") {
+					if (errorReceiptAllowance <= 0) {
+						receiptFailure = "receipt_failed_unexplained";
+						resolve("failed");
+						return;
+					}
+					errorReceiptAllowance -= 1;
+				}
+				receiptIds.add(id);
+				if (receiptIds.size >= expectedReceipts) resolve("receipts");
 			};
 		});
 		binding.steerReceiptWaiter = receipt;
@@ -1037,13 +1068,15 @@ export class AntigravityRuntime {
 			clearTimeout(timer);
 			if (binding.steerReceiptWaiter === receipt) binding.steerReceiptWaiter = undefined;
 		}
-		if (resumed === "failed" || receiptResult === "failed" || resumed === "timeout" ||
-			(resumed === "completed" && receiptResult !== "receipts")) {
+		if (receiptFailure !== undefined || resumed === "timeout" ||
+			(resumed === "completed" && receiptIds.size < expectedReceipts)) {
+			const reason = receiptFailure ?? (resumed === "timeout" ? "receipt_timeout" : "completed_without_receipts");
 			// Set the reason before closing: close handling otherwise records a generic drop.
 			binding.closeReason = "Pi steered while Antigravity had Pi tool calls parked";
+			binding.closeCode = `parked_steer:${reason}`;
 			if (binding.turnCompletion === completion) await binding.connection.close();
 			await completion;
-			return false;
+			return fallback(reason);
 		}
 		// A response may already be queued behind the final receipt on stdio.
 		// Allow the response already in transit to be dispatched before cancelling.
@@ -1056,20 +1089,23 @@ export class AntigravityRuntime {
 			clearTimeout(timer);
 			if (!stopped) {
 				binding.closeReason = "Pi steered while Antigravity had Pi tool calls parked";
+				binding.closeCode = "parked_steer:cancel_timeout";
 				await binding.connection.close();
 				await completion;
-				return false;
+				return fallback("cancel_timeout");
 			}
 		} else {
 			await completion;
 		}
-		if (!binding.turnResponseReceived || isConnectionDead(binding.connection) || binding.needsReconstruction ||
-			binding.expectedAssistantFingerprint !== messageFingerprint(assistant)) return false;
+		if (!binding.turnResponseReceived) return fallback("response_missing");
+		if (isConnectionDead(binding.connection)) return fallback("connection_dead");
+		if (binding.needsReconstruction) return fallback("needs_reconstruction");
+		if (binding.expectedAssistantFingerprint !== messageFingerprint(assistant)) return fallback("assistant_fingerprint_changed");
 		binding.messageCount = steerStart;
 		binding.historyFingerprint = messagesFingerprint(prefix);
 		binding.expectedAssistantFingerprint = undefined;
 		this.persistBinding(binding);
-		return true;
+		return { continued: true };
 	}
 
 	private async awaitContinuation(binding: Binding, signal?: AbortSignal): Promise<void> {
@@ -1504,7 +1540,7 @@ export class AntigravityRuntime {
 		cancelPermission(binding);
 		cancelPiTools(binding, "Antigravity session closed before Pi returned the tool result");
 		binding.closeReason = binding.closeReason ?? "the binding was dropped";
-		recordClose(binding.closeReason, { key: binding.key, session: binding.session.sessionId, removeSaved });
+		recordClose(binding.closeReason, { key: binding.key, session: binding.session.sessionId, removeSaved, code: binding.closeCode });
 		await Promise.allSettled([binding.connection.close(), binding.bridge?.close() ?? Promise.resolve()]);
 	}
 

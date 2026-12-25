@@ -93,8 +93,11 @@ describe("steer continuation", () => {
     if (scenario === "steer-no-proof" || scenario === "steer-failed" || scenario === "steer-cancelled") {
      const closeLog = path.join(process.env.PI_CODING_AGENT_DIR!, "antigravity-acp-provider", "close-log.jsonl");
      const closeEntries = fs.readFileSync(closeLog, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+     // ACP v1 schema drops the unknown `cancelled` tool status, so that fixture
+     // scenario reaches the same missing-receipt timeout as steer-no-proof.
+     const expectedCode = scenario === "steer-failed" ? "parked_steer:receipt_failed_unexplained" : "parked_steer:receipt_timeout";
      expect(closeEntries.some((entry) => entry.key === `sid:${options.sessionId}` &&
-      entry.reason === "Pi steered while Antigravity had Pi tool calls parked")).toBe(true);
+      entry.reason === "Pi steered while Antigravity had Pi tool calls parked" && entry.code === expectedCode)).toBe(true);
     }
     if (scenario === "steer-hang") {
      expect(entries.find((entry) => entry.method === "bridge/result")?.result).toContain("ACTUAL_OUTPUT_");
@@ -141,5 +144,152 @@ describe("steer continuation", () => {
    expect(entries.findIndex((entry) => entry.method === "session/cancel")).toBeGreaterThan(entries.lastIndexOf(receipts[2]));
    console.log(JSON.stringify({ scenario: "parallel", receipts, cancel: entries.find((entry) => entry.method === "session/cancel"), connections: connections.length }));
   } finally { await runtime.close(); fs.rmSync(root, { recursive: true, force: true }); }
+ }, 10_000);
+ it("continues warm when a delivered isError result gets a failed ACP receipt", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-steer-failed-business-"));
+  const log = path.join(root, "agent.log");
+  const store = new AcpSessionStore(path.join(root, "sessions.json"));
+  const remove = vi.spyOn(store, "remove");
+  const connections: AntigravityAcpConnection[] = [];
+  const cancels: string[] = [];
+  const runtime = new AntigravityRuntime((options) => {
+   const connection = new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fixture, "steer-failed"],
+    env: { ...options.env, FAKE_AGENT_LOG_FILE: log } });
+   connections.push(connection);
+   const cancel = connection.cancel.bind(connection);
+   connection.cancel = async (sessionId) => { cancels.push(sessionId); return cancel(sessionId); };
+   return connection;
+  }, "yolo", store, { reconstructionChars: 1_000 });
+  const options = { sessionId: "steer-failed-business", apiKey: "test-key" };
+  try {
+   const original: Context = { messages: [{ role: "user", content: "use bridge", timestamp: 1 }],
+    tools: [{ name: "echo", description: "Echo", parameters: Type.Object({ text: Type.String() }) }] };
+   const first = await runtime.stream(model, original, options).stream.result();
+   expect(first.stopReason).toBe("toolUse");
+   const call = first.content.find((part) => part.type === "toolCall");
+   if (!call) throw new Error("missing tool call");
+   const before = store.get(options.sessionId);
+   remove.mockClear();
+   const result: Context["messages"][number] = { role: "toolResult", toolCallId: call.id, toolName: call.name,
+    content: [{ type: "text", text: "SEND_HELD_AS_DRAFT: announcement not delivered" }], isError: true, timestamp: 2 };
+   const response = await runtime.stream(model, { ...original, messages: [...original.messages, first, result,
+    { role: "user", content: "Steer: summarize now", timestamp: 3 }] }, options).stream.result();
+   expect(response.stopReason).toBe("stop");
+   expect(response.content.some((part) => part.type === "toolCall")).toBe(false);
+   const entries = fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+   const prompts = entries.filter((entry) => entry.method === "session/prompt");
+   expect(prompts).toHaveLength(2);
+   expect(connections).toHaveLength(1);
+   expect(prompts[1].sessionId).toBe(prompts[0].sessionId);
+   expect(store.get(options.sessionId)?.acpSessionId).toBe(before?.acpSessionId);
+   expect(remove).not.toHaveBeenCalled();
+   expect(entries.find((entry) => entry.method === "bridge/result")?.result).toBe("SEND_HELD_AS_DRAFT: announcement not delivered");
+   expect(entries.find((entry) => entry.method === "agent/receipt")?.status).toBe("failed");
+   expect(prompts[1].prompt).toEqual([{ type: "text", text: "Steer: summarize now" }]);
+   expect(cancels).toEqual([before?.acpSessionId]);
+   const closeLog = path.join(process.env.PI_CODING_AGENT_DIR!, "antigravity-acp-provider", "close-log.jsonl");
+   if (fs.existsSync(closeLog)) {
+    const closeEntries = fs.readFileSync(closeLog, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    expect(closeEntries.some((entry) => entry.key === `sid:${options.sessionId}` && entry.removeSaved === true)).toBe(false);
+   }
+  } finally { await runtime.close(); fs.rmSync(root, { recursive: true, force: true }); }
+ }, 10_000);
+ it("still rebuilds on a cancelled receipt even when the Pi tool result is an error", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-steer-cancelled-error-"));
+  const log = path.join(root, "agent.log");
+  const store = new AcpSessionStore(path.join(root, "sessions.json"));
+  const remove = vi.spyOn(store, "remove");
+  const connections: AntigravityAcpConnection[] = [];
+  const runtime = new AntigravityRuntime((options) => {
+   const connection = new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fixture, "steer-cancelled"],
+    env: { ...options.env, FAKE_AGENT_LOG_FILE: log } });
+   connections.push(connection);
+   return connection;
+  }, "yolo", store, { reconstructionChars: 1_000 });
+  const options = { sessionId: "steer-cancelled-error", apiKey: "test-key" };
+  try {
+   const original: Context = { messages: [{ role: "user", content: "use bridge", timestamp: 1 }],
+    tools: [{ name: "echo", description: "Echo", parameters: Type.Object({ text: Type.String() }) }] };
+   const first = await runtime.stream(model, original, options).stream.result();
+   const call = first.content.find((part) => part.type === "toolCall");
+   if (!call) throw new Error("missing tool call");
+   const before = store.get(options.sessionId);
+   remove.mockClear();
+   const result: Context["messages"][number] = { role: "toolResult", toolCallId: call.id, toolName: call.name,
+    content: [{ type: "text", text: "cancelled tool output" }], isError: true, timestamp: 2 };
+   const response = await runtime.stream(model, { ...original, messages: [...original.messages, first, result,
+    { role: "user", content: "Steer: summarize now", timestamp: 3 }] }, options).stream.result();
+   expect(response.stopReason).toBe("stop");
+   const entries = fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+   const prompts = entries.filter((entry) => entry.method === "session/prompt");
+   expect(connections).toHaveLength(2);
+   expect(prompts[1].sessionId).not.toBe(prompts[0].sessionId);
+   expect(store.get(options.sessionId)?.acpSessionId).not.toBe(before?.acpSessionId);
+   expect(remove).toHaveBeenCalledWith(options.sessionId);
+   expect(JSON.stringify(prompts[1].prompt)).toContain("Steer: summarize now");
+   const closeLog = path.join(process.env.PI_CODING_AGENT_DIR!, "antigravity-acp-provider", "close-log.jsonl");
+   const closeEntries = fs.readFileSync(closeLog, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+   // ACP v1 drops an unknown `cancelled` status, so this surfaces as a missing receipt.
+   expect(closeEntries.some((entry) => entry.key === `sid:${options.sessionId}` && entry.removeSaved === true &&
+    entry.code === "parked_steer:receipt_timeout")).toBe(true);
+  } finally { await runtime.close(); fs.rmSync(root, { recursive: true, force: true }); }
+ }, 10_000);
+ async function parallelMixed(scenarioSessionId: string, resultsAreErrors: [boolean, boolean]) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-steer-parallel-mixed-"));
+  const log = path.join(root, "agent.log");
+  const store = new AcpSessionStore(path.join(root, "sessions.json"));
+  const remove = vi.spyOn(store, "remove");
+  const connections: AntigravityAcpConnection[] = [];
+  const runtime = new AntigravityRuntime((options) => {
+   const connection = new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fixture, "steer-parallel-mixed"],
+    env: { ...options.env, FAKE_AGENT_LOG_FILE: log } });
+   connections.push(connection);
+   return connection;
+  }, "yolo", store, { reconstructionChars: 1_000 });
+  const options = { sessionId: scenarioSessionId, apiKey: "test-key" };
+  try {
+   const context: Context = { messages: [{ role: "user", content: "use bridge parallel", timestamp: 1 }],
+    tools: [{ name: "echo", description: "Echo", parameters: Type.Object({ text: Type.String() }) }] };
+   const first = await runtime.stream(model, context, options).stream.result();
+   const calls = first.content.filter((part) => part.type === "toolCall");
+   expect(calls).toHaveLength(2);
+   const before = store.get(options.sessionId)?.acpSessionId;
+   remove.mockClear();
+   const results: Context["messages"] = calls.map((call, index) => ({ role: "toolResult", toolCallId: call.id,
+    toolName: call.name, content: [{ type: "text", text: `result ${index}` }], isError: resultsAreErrors[index]!, timestamp: 2 }));
+   const response = await runtime.stream(model, { ...context, messages: [...context.messages, first, ...results,
+    { role: "user", content: "summarize", timestamp: 3 }] }, options).stream.result();
+   expect(response.stopReason).toBe("stop");
+   const entries = fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+   const prompts = entries.filter((entry) => entry.method === "session/prompt");
+   const after = store.get(options.sessionId)?.acpSessionId;
+   return { entries, prompts, connections, remove, before, after, sessionId: options.sessionId };
+  } finally { await runtime.close(); fs.rmSync(root, { recursive: true, force: true }); }
+ }
+ it("continues warm when parallel receipts mix completed and a confirmed error failure", async () => {
+  const outcome = await parallelMixed("steer-parallel-mixed-warm", [false, true]);
+  expect(outcome.connections).toHaveLength(1);
+  expect(outcome.prompts).toHaveLength(2);
+  expect(outcome.prompts[1].sessionId).toBe(outcome.prompts[0].sessionId);
+  expect(outcome.after).toBe(outcome.before);
+  expect(outcome.remove).not.toHaveBeenCalled();
+  expect(outcome.entries.find((entry) => entry.method === "bridge/result")?.result).toBe("result 0,result 1");
+  expect(outcome.entries.filter((entry) => entry.method === "agent/receipt").map((entry) => entry.status)).toEqual(["completed", "failed"]);
+  const closeLog = path.join(process.env.PI_CODING_AGENT_DIR!, "antigravity-acp-provider", "close-log.jsonl");
+  if (fs.existsSync(closeLog)) {
+   const closeEntries = fs.readFileSync(closeLog, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+   expect(closeEntries.some((entry) => entry.key === `sid:${outcome.sessionId}` && entry.removeSaved === true)).toBe(false);
+  }
+ }, 10_000);
+ it("rebuilds when a parallel failed receipt has no delivered error result to confirm", async () => {
+  const outcome = await parallelMixed("steer-parallel-mixed-unexplained", [false, false]);
+  expect(outcome.connections).toHaveLength(2);
+  expect(outcome.prompts).toHaveLength(2);
+  expect(outcome.prompts[1].sessionId).not.toBe(outcome.prompts[0].sessionId);
+  expect(outcome.remove).toHaveBeenCalledWith(outcome.sessionId);
+  const closeLog = path.join(process.env.PI_CODING_AGENT_DIR!, "antigravity-acp-provider", "close-log.jsonl");
+  const closeEntries = fs.readFileSync(closeLog, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  expect(closeEntries.some((entry) => entry.key === `sid:${outcome.sessionId}` && entry.removeSaved === true &&
+   entry.code === "parked_steer:receipt_failed_unexplained")).toBe(true);
  }, 10_000);
 });

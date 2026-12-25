@@ -473,11 +473,19 @@ for await (const line of rl) {
 						notify({ sessionUpdate: "tool_call_update", toolCallId, status });
 					};
 					if (scenario === "steer-no-proof") return;
-					if (scenario === "steer-failed" || scenario === "steer-cancelled") { receipt("acp-tool-1", scenario === "steer-failed" ? "failed" : "cancelled"); return; }
+					if (scenario?.startsWith("steer-failed") || scenario === "steer-cancelled") {
+						receipt("acp-tool-1", scenario?.startsWith("steer-failed") ? "failed" : "cancelled");
+						return;
+					}
 					if (scenario === "steer-parallel") {
 						receipt("acp-tool-1");
 						receipt("acp-tool-1"); // duplicate must not release the waiter
 						setTimeout(() => receipt("acp-tool-2"), 150);
+						return;
+					}
+					if (scenario === "steer-parallel-mixed") {
+						receipt("acp-tool-1", "completed");
+						setTimeout(() => receipt("acp-tool-2", "failed"), 150);
 						return;
 					}
 					if (scenario?.startsWith("steer-adverse") || scenario === "steer-hang") {
